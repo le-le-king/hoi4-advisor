@@ -4,39 +4,369 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>世界资料库 · 钢四参谋</title>
-<link rel="stylesheet" href="style.css?v=4">
+<style>
+/* 钢四参谋 · 世界资料库引导页
+   风格跟 qqbetter_auto_reply 的引导页保持一致：浅灰底、白卡片、靛蓝主色。 */
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+:root {
+  --bg: #f0f2f5;
+  --card: #ffffff;
+  --ink: #1a1a2e;
+  --muted: #6b7280;
+  --line: #e2e8f0;
+  --accent: #6366f1;
+  --accent-soft: rgba(99, 102, 241, .10);
+  --ok: #22c55e;
+  --warn: #f59e0b;
+  --err: #ef4444;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+  min-height: 100vh;
+  padding: 32px 16px 72px;
+  -webkit-font-smoothing: antialiased;
+}
+
+.shell { max-width: 880px; margin: 0 auto; }
+
+/* ── 顶部 ─────────────────────────────── */
+.head { text-align: center; margin-bottom: 26px; }
+.head h1 { font-size: 22px; letter-spacing: .5px; }
+.head p { color: var(--muted); font-size: 13px; margin-top: 8px; }
+
+/* ── 步骤条 ───────────────────────────── */
+.steps { display: flex; align-items: center; justify-content: center; gap: 6px; margin-bottom: 26px; }
+.step-dot {
+  display: flex; align-items: center; gap: 7px;
+  font-size: 12px; color: var(--muted); padding: 5px 12px; border-radius: 20px;
+  transition: .2s; white-space: nowrap;
+}
+.step-dot b {
+  width: 20px; height: 20px; border-radius: 50%; background: #d7dce5; color: #fff;
+  display: grid; place-items: center; font-size: 11px; font-weight: 600;
+}
+.step-dot.on { background: var(--accent-soft); color: var(--accent); }
+.step-dot.on b { background: var(--accent); }
+.step-dot.done b { background: var(--ok); }
+/* 走过的步骤可以点回去；没到过的保持不可点，鼠标也不给手型。
+   点回「开始」以后，前面走过的步骤不再是"已完成"（done），但仍标成淡蓝表示走过了，
+   不然看着像全都没走。 */
+.step-dot.reach { cursor: pointer; }
+.step-dot.reach:not(.done):not(.on) b { background: #c7d2fe; }
+.step-dot.reach:hover { background: #eef2ff; }
+.step-dot.reach:hover b { background: #a5b4fc; }
+.step-dot.reach.on:hover { background: var(--accent-soft); }
+.step-sep { width: 18px; height: 1px; background: var(--line); }
+
+/* ── 卡片 ─────────────────────────────── */
+.card {
+  background: var(--card); border-radius: 14px; padding: 26px;
+  box-shadow: 0 1px 3px rgba(16, 24, 40, .05), 0 8px 24px -12px rgba(16, 24, 40, .12);
+  margin-bottom: 16px;
+}
+.card h2 { font-size: 16px; margin-bottom: 4px; }
+.card .hint { color: var(--muted); font-size: 12.5px; line-height: 1.75; margin-bottom: 18px; }
+
+/* ── 插画 ─────────────────────────────── */
+.art { display: flex; justify-content: center; margin: 4px 0 18px; }
+.art svg { width: 100%; max-width: 420px; height: auto; }
+
+/* ── 行 / 状态 ────────────────────────── */
+.row { display: flex; gap: 12px; align-items: flex-start; padding: 11px 0; border-top: 1px solid var(--line); }
+.row:first-of-type { border-top: 0; }
+.row .k { color: var(--muted); font-size: 12.5px; width: 96px; flex: none; padding-top: 1px; }
+.row .v { font-size: 13px; word-break: break-all; line-height: 1.6; flex: 1; }
+.mono { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-size: 12px; }
+
+.chip {
+  display: inline-block; padding: 2px 9px; border-radius: 5px;
+  font-size: 11.5px; font-weight: 600; margin: 0 6px 6px 0; background: #eef0f4; color: #475569;
+}
+.chip.ok { background: rgba(34, 197, 94, .12); color: #16a34a; }
+.chip.warn { background: rgba(245, 158, 11, .12); color: #d97706; }
+.chip.off { background: #eef0f4; color: #94a3b8; text-decoration: line-through; }
+
+/* ── 世界卡片 ─────────────────────────── */
+.pick { display: grid; gap: 12px; }
+.opt {
+  border: 2px solid var(--line); border-radius: 12px; padding: 16px 18px;
+  cursor: pointer; transition: .15s; display: flex; justify-content: space-between;
+  align-items: center; gap: 14px;
+}
+.opt:hover { border-color: #c7d2fe; }
+.opt.sel { border-color: var(--accent); background: var(--accent-soft); }
+.opt .t { font-size: 14px; font-weight: 600; margin-bottom: 6px; }
+.opt .m { font-size: 12px; color: var(--muted); line-height: 1.7; }
+.opt .n { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); text-align: right; flex: none; }
+.opt .n b { color: var(--ink); font-size: 15px; }
+
+/* ── 存档下拉（一百多份平铺没法看，收起来）───────── */
+.dd { position: relative; margin-top: 12px; }
+.dd-btn {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  text-align: left; padding: 11px 14px;
+  border: 2px solid var(--line); border-radius: 11px; background: #fff;
+}
+.dd-btn:hover:not(:disabled) { border-color: #c7d2fe; background: #fff; }
+.dd.open .dd-btn { border-color: var(--accent); background: #fff; }
+.dd-lab { flex: none; color: var(--muted); font-size: 12.5px; }
+.dd-main { flex: 1; min-width: 0; }
+.dd-name {
+  display: block; font-size: 13.5px; font-weight: 600; line-height: 1.5;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.dd-meta {
+  display: block; font-size: 11.5px; color: var(--muted); margin-top: 2px;
+  line-height: 1.55; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 箭头用 CSS 画的三角：字体里的 ▾ 在部分系统上细得像个点 */
+.dd-arrow {
+  flex: none; width: 0; height: 0; margin-right: 2px;
+  border-left: 5px solid transparent; border-right: 5px solid transparent;
+  border-top: 6px solid #64748b; transition: transform .15s, border-color .15s;
+}
+.dd.open .dd-arrow { transform: rotate(180deg); border-top-color: var(--accent); }
+
+.dd-panel {
+  position: absolute; z-index: 30; left: 0; right: 0; top: calc(100% + 6px);
+  background: #fff; border: 1px solid var(--line); border-radius: 12px;
+  box-shadow: 0 18px 40px -18px rgba(16, 24, 40, .38), 0 2px 8px rgba(16, 24, 40, .06);
+  overflow: hidden;
+}
+.dd-filter { padding: 8px; border-bottom: 1px solid var(--line); background: #fbfcfd; }
+.dd-filter input {
+  width: 100%; padding: 8px 10px; border: 1px solid #d7dae0; border-radius: 8px;
+  font-family: inherit; font-size: 12.5px; color: var(--ink); background: #fff;
+}
+.dd-filter input:focus {
+  outline: none; border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, .12);
+}
+.dd-list { max-height: 302px; overflow-y: auto; padding: 6px; }
+.dd-item {
+  display: flex; gap: 9px; align-items: flex-start;
+  padding: 9px 10px; border-radius: 9px; border: 1px solid transparent;
+  cursor: pointer;
+}
+.dd-item:hover { background: #f8faff; }
+.dd-item.sel { background: var(--accent-soft); border-color: #c7d2fe; }
+.dd-item.off { opacity: .5; cursor: not-allowed; }
+.dd-tick {
+  flex: none; width: 13px; text-align: center; line-height: 1.6;
+  font-size: 12px; font-weight: 700; color: var(--accent);
+}
+.dd-item .t { font-size: 12.8px; font-weight: 600; word-break: break-all; }
+.dd-item .m { font-size: 11.5px; color: var(--muted); margin-top: 3px; line-height: 1.6; }
+.dd-empty { padding: 16px; text-align: center; font-size: 12.5px; color: var(--muted); }
+
+/* ── 进度 ─────────────────────────────── */
+.bar { height: 9px; border-radius: 6px; background: #e8ebf1; overflow: hidden; margin: 14px 0 10px; }
+.bar > i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #818cf8, var(--accent)); transition: width .35s ease; }
+.plog { font-size: 12.5px; color: var(--muted); display: flex; justify-content: space-between; }
+
+/* ── 按钮 ─────────────────────────────── */
+.acts { display: flex; gap: 10px; justify-content: flex-end; margin-top: 20px; flex-wrap: wrap; }
+button {
+  font: inherit; cursor: pointer; border-radius: 9px; padding: 9px 20px;
+  border: 1px solid var(--line); background: #fff; color: var(--ink); font-size: 13.5px;
+  transition: .15s;
+}
+button:hover:not(:disabled) { border-color: #c7d2fe; background: #f8faff; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+button.primary:hover:not(:disabled) { background: #4f46e5; border-color: #4f46e5; }
+button.ghost { border-color: transparent; color: var(--muted); }
+button.danger { color: var(--err); }
+button:disabled { opacity: .5; cursor: not-allowed; }
+
+/* ── 提示条 ───────────────────────────── */
+.note {
+  border-radius: 10px; padding: 11px 14px; font-size: 12.5px; line-height: 1.7;
+  margin-top: 14px; background: #f6f8fb; color: #475569;
+}
+.note.warn { background: rgba(245, 158, 11, .09); color: #92400e; }
+.note.err { background: rgba(239, 68, 68, .08); color: #b91c1c; }
+.note ul { margin: 4px 0 0 18px; }
+/* 空的提示条不要留一条灰带（开始页在数据回来之前有几条是空的）*/
+.note:empty { display: none; }
+
+/* ── 世界卡（开始页第一件事：世界读没读） ──
+   0.12.7：开始页的顺序改成"先世界、后存档"，这块就是那个"先"。
+   没读完世界时下面的存档区整块锁住（.locked），别让人先选档再发现地名全错。 */
+.wgate {
+  margin-top: 16px; border: 1px solid var(--line); border-radius: 12px;
+  padding: 14px 16px; background: #fbfcfd;
+}
+.wgate-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.wgate-main { min-width: 0; }
+.wgate-t { font-size: 14px; font-weight: 600; letter-spacing: .2px; }
+.wgate-m { font-size: 12px; color: var(--muted); margin-top: 5px; line-height: 1.7; }
+.wgate .acts { margin-top: 12px; }
+.wgate-warn {
+  margin-top: 10px; padding: 10px 12px; border-radius: 9px;
+  background: rgba(245, 158, 11, .09); color: #92400e;
+  font-size: 12.5px; line-height: 1.75;
+}
+.wgate-warn b { font-weight: 600; }
+
+/* 没读完世界：存档区锁住（灰掉 + 不给点），并压一条说明在上面 */
+#s0-savelock { background: rgba(99, 102, 241, .07); color: #4338ca; }
+#s0-savesec { transition: opacity .15s; }
+#s0-savesec.locked { opacity: .45; pointer-events: none; }
+#s0-savelock.hidden { display: none !important; }
+
+/* ── 世界列表 ─────────────────────────── */
+.wrow {
+  display: flex; justify-content: space-between; align-items: center; gap: 14px;
+  padding: 14px 0; border-top: 1px solid var(--line);
+}
+.wrow:first-of-type { border-top: 0; }
+.wrow .t { font-size: 13.5px; font-weight: 600; }
+.wrow .m { font-size: 12px; color: var(--muted); margin-top: 5px; }
+.wrow .btns { display: flex; gap: 8px; flex: none; }
+.wrow .btns button { padding: 6px 13px; font-size: 12.5px; }
+
+.dot { width: 7px; height: 7px; border-radius: 50%; background: #cbd5e1; display: inline-block; margin-right: 7px; }
+.dot.on { background: var(--ok); box-shadow: 0 0 0 3px rgba(34, 197, 94, .15); }
+
+.hidden { display: none !important; }
+.foot { text-align: center; color: #98a2b3; font-size: 11.5px; margin-top: 22px; }
+
+/* ── 手动指定目录那一行（替代被 iframe 禁掉的 prompt）── */
+.manrow {
+  display: flex;
+  gap: 8px;
+  margin: 12px 0 4px;
+  align-items: stretch;
+}
+.manrow input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 9px 12px;
+  border: 1px solid #d7dae0;
+  border-radius: 8px;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 13px;
+  background: #fff;
+  color: #1f2430;
+}
+.manrow input:focus {
+  outline: none;
+  border-color: #6366f1;
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, .12);
+}
+.manrow button { flex: 0 0 auto; }
+
+/* ── 页面内提示条（替代被 iframe 禁掉的 alert）── */
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 28px;
+  transform: translateX(-50%) translateY(12px);
+  max-width: min(560px, 86vw);
+  padding: 11px 18px;
+  border-radius: 10px;
+  background: #1f2430;
+  color: #fff;
+  font-size: 13.5px;
+  line-height: 1.55;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, .22);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .18s ease, transform .18s ease;
+  z-index: 99;
+}
+.toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+.toast.err { background: #b42318; }
+
+/* ── 第 0 步：启动闸门 ─────────────────── */
+.donelist { list-style: none; margin: 8px 0 0; padding: 0; font-size: 12.5px; }
+.donelist li { padding: 3px 0; color: var(--muted); }
+.donelist li.ok { color: #16a34a; }
+.donelist li.bad { color: #b91c1c; }
+.note.ok { background: rgba(34, 197, 94, .10); color: #15803d; }
+.warntext { color: #92400e; }
+button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+button.primary:disabled { opacity: .5; }
+
+</style>
 </head>
 <body>
 <div class="shell">
 
   <div class="head">
-    <h1>世界资料库</h1>
+    <h1>世界资料库<span id="build-tag" style="font-size:11px;color:#98a2b3;font-weight:400;margin-left:8px">v0.13.2</span>
+      <button class="ghost" id="nav-game" style="float:right;font-size:13px">游戏面板</button></h1>
     <p>让她认识你这局游戏的地图：多少省、多少州、都叫什么名字。</p>
   </div>
 
+  <!-- 走过来的步骤能点回去（0.12.6）：没到过的点不响应，免得跳过门槛 -->
   <div class="steps" id="steps">
-    <div class="step-dot on" data-s="0"><b>0</b>开始</div>
+    <div class="step-dot on" data-s="0" role="button" title="回到开始"><b>0</b>开始</div>
     <i class="step-sep"></i>
-    <div class="step-dot" data-s="1"><b>1</b>找到游戏</div>
+    <div class="step-dot" data-s="1" role="button" title="找到游戏"><b>1</b>找到游戏</div>
     <i class="step-sep"></i>
-    <div class="step-dot" data-s="2"><b>2</b>选世界</div>
+    <div class="step-dot" data-s="2" role="button" title="选世界"><b>2</b>选世界</div>
     <i class="step-sep"></i>
-    <div class="step-dot" data-s="3"><b>3</b>读取</div>
+    <div class="step-dot" data-s="3" role="button" title="读取"><b>3</b>读取</div>
     <i class="step-sep"></i>
-    <div class="step-dot" data-s="4"><b>4</b>完成</div>
+    <div class="step-dot" data-s="4" role="button" title="完成"><b>4</b>完成</div>
   </div>
 
-  <!-- ══════════ 第 0 步：开始（启动闸门） ══════════ -->
+  <!-- ══════════ 第 0 步：开始（先世界，后存档） ══════════ -->
   <section class="card" id="s0">
-    <h2>先让我接上这局游戏</h2>
-    <p class="hint">选一个存档 → 我把代理注进游戏 → 把存档读进来 → 核对世界数据。
-      <b>四步全部成功才算接上</b>，没接上之前工具不会动你的部队。</p>
+    <h2>先读世界，再选存档</h2>
+    <p class="hint">顺序跟你在游戏里做的事一样：<b>先在启动器把 mod 挑好</b> → 我读一遍这张地图
+      （省、州、国名）→ <b>再选这局要用的存档</b>启动。世界没读之前，存档先不让选。</p>
 
     <div class="row"><span class="k">游戏</span><span class="v" id="s0-game">正在找…</span></div>
-    <div class="row"><span class="k">存档</span><span class="v" id="s0-picked">还没选</span></div>
 
-    <div class="pick" id="s0-saves" style="margin-top:14px">
-      <div class="note">正在列存档…</div>
+    <!-- ① 世界：没有它就不知道这局的省/州叫什么 -->
+    <div class="wgate" id="s0-wgate">
+      <div class="wgate-top">
+        <div class="wgate-main">
+          <div class="wgate-t" id="s0-world-name">正在读世界…</div>
+          <div class="wgate-m" id="s0-world-meta">—</div>
+        </div>
+        <span class="chip" id="s0-world-badge"></span>
+      </div>
+      <div class="wgate-warn hidden" id="s0-world-warn"></div>
+      <div class="acts">
+        <button class="ghost" id="s0-world-read">读取世界 →</button>
+      </div>
+    </div>
+
+    <!-- ② 存档：世界没读完之前锁着 -->
+    <div class="note" id="s0-savelock">先读完世界，这里才能选存档。
+      点上面的「读取世界 →」走一遍（找到游戏 → 选世界 → 读取），回来就能选了。</div>
+
+    <div id="s0-savesec">
+      <!-- 存档收在一个下拉里：一百多份平铺出来没法看，也找不到自己要的那份 -->
+      <div class="dd" id="s0-dd">
+        <button type="button" class="dd-btn" id="s0-ddbtn" aria-haspopup="listbox" aria-expanded="false">
+          <span class="dd-lab">存档</span>
+          <span class="dd-main">
+            <span class="dd-name" id="s0-picked">正在找存档…</span>
+            <span class="dd-meta" id="s0-pickmeta">—</span>
+          </span>
+          <span class="dd-arrow" aria-hidden="true"></span>
+        </button>
+        <div class="dd-panel hidden" id="s0-ddpanel">
+          <div class="dd-filter hidden" id="s0-filterwrap">
+            <input type="text" id="s0-filter" spellcheck="false" placeholder="按名字 / 玩家 / 年份过滤">
+          </div>
+          <div class="dd-list" id="s0-saves" role="listbox">
+            <div class="note">正在列存档…</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="note" id="s0-count" style="margin-top:10px"></div>
+      <div class="note" id="s0-info" style="margin-top:14px"></div>
     </div>
 
     <div id="s0-bar-wrap" class="hidden" style="margin-top:16px">
@@ -48,13 +378,15 @@
     <div class="note" id="s0-note"></div>
 
     <div class="acts">
-      <button id="s0-refresh">刷新存档列表</button>
+      <button id="s0-refresh" class="ghost">刷新存档列表</button>
+      <button id="s0-worlds" class="ghost">去我的资料库</button>
+      <button id="s0-parse" disabled>解析这份存档</button>
       <button id="s0-go" class="primary" disabled>开始启动</button>
     </div>
   </section>
 
   <!-- ══════════ 第 1 步：找到游戏 ══════════ -->
-  <section class="card" id="s1">
+  <section class="card hidden" id="s1">
     <h2>找到你的游戏</h2>
     <p class="hint">我会去看游戏目录和启动器留下的 mod 清单，不碰存档、不改游戏文件。</p>
 
@@ -100,6 +432,7 @@
     </div>
 
     <div class="acts">
+      <button class="ghost" id="s1-back">← 上一步</button>
       <button class="ghost" id="s1-rescan">重新查找</button>
       <button class="ghost" id="s1-manual">手动指定目录</button>
       <button class="primary" id="s1-next">下一步 →</button>
@@ -109,7 +442,8 @@
   <!-- ══════════ 第 2 步：选世界 ══════════ -->
   <section class="card hidden" id="s2">
     <h2>要读哪个世界</h2>
-    <p class="hint">世界 = 游戏版本 + 一组 mod。启用 mod 的那份会和游戏里完全一致；原版那份留着做对照。</p>
+    <p class="hint">世界 = 游戏版本 + 一组 mod。启用 mod 的那份会和游戏里完全一致；原版那份留着做对照。
+      读完会回到开始页，接着选这局的存档。</p>
 
     <div class="art">
       <svg viewBox="0 0 420 122" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="两个世界卡片">
@@ -212,7 +546,7 @@
 
     <div class="acts">
       <button class="ghost" id="s4-manage">资料库管理</button>
-      <button class="primary" id="s4-done">就它了</button>
+      <button class="primary" id="s4-done">就这世界，去选存档 →</button>
     </div>
   </section>
 
@@ -223,9 +557,30 @@
     <div id="s5-list"></div>
     <div class="note" id="s5-note"></div>
     <div class="acts">
+      <button class="ghost" id="s5-resave">换一份存档</button>
       <button class="ghost" id="s5-add">再读一个世界</button>
       <button class="primary" id="s5-back">回到引导</button>
     </div>
+  </section>
+
+  <!-- ══════════ 游戏视图：接管师表（0.15.2） ══════════ -->
+  <section class="card hidden" id="s6">
+    <h2>游戏 · 接管师表</h2>
+    <p class="hint">接管账本里的师和她们现在的位置。画线/包围的口令走猫娘，
+      这里看状态、也能一键编排。</p>
+
+    <div class="row"><span class="k">状态</span><span class="v" id="s6-info">读取中…</span></div>
+    <div class="note hidden" id="s6-err"></div>
+
+    <div class="acts">
+      <button class="ghost" id="s6-refresh">刷新</button>
+      <input type="text" id="s6-target" placeholder="目标国名，比如「波兰」"
+             style="flex:1;min-width:160px">
+      <button class="primary" id="s6-draw">画前线（自动编排）</button>
+      <button class="ghost" id="s6-back">← 资料库向导</button>
+    </div>
+
+    <div id="s6-table" style="margin-top:12px;max-height:420px;overflow:auto"></div>
   </section>
 
   <div class="foot">资料库只存游戏自己的公开数据（地图、州、国名），不碰存档，也不改游戏文件。</div>
@@ -233,6 +588,1114 @@
 
 <div class="toast" id="toast"></div>
 
-<script src="app.js?v=3"></script>
+<script>
+/* 世界资料库引导页
+ *
+ * 跟宿主的 ui-api 打交道：POST /ui-api/runs 起一次调用，轮询到终态，
+ * 再 GET /export 取业务数据（跟 qqbetter_auto_reply 的 callPlugin 一个路子，
+ * 只是这里用轮询代替 SSE，少一个文件、少一种出错姿势）。
+ */
+(function () {
+  'use strict';
+
+  // 面板嵌在宿主的 iframe 里，浏览器默认会"恢复上次滚动位置"。
+  // 上次用户可能停在列表底部，重开面板就落在中间，看着像顶部（标题、开始按钮）
+  // 整块不见了 —— 0.12.3 之前就有人以为是页面丢失。关掉恢复，一律从头看。
+  if (typeof history !== 'undefined' && 'scrollRestoration' in history) {
+    try { history.scrollRestoration = 'manual'; } catch (e) { /* 忽略 */ }
+  }
+
+  // 插件 id 固定，别从 URL 猜——宿主给的页面路径不一定带 /plugin/<id>/
+  var pluginId = 'hoi4_advisor';
+  // 宿主的面板接口挂在 <origin>/runs 这一组全局路由上（跟 qqbetter_auto_reply 同一个），
+  // 靠 body 里的 plugin_id 区分是谁。之前自己拼 /plugin/<id>/ui-api/runs 就是那个 404。
+  var RUNS = '/runs';
+
+  var S = {
+    game: null,       // {dir, version, mods}
+    saves: [],        // 开始页列出来的存档
+    save: '',         // 选中的存档路径
+    selectedSave: -1,
+    startup: null,    // 启动进度
+    ready: false,     // 闸门：四步全绿才 true
+    options: [],      // preview 出来的候选世界
+    selected: 0,
+    build: null,
+    worlds: [],
+    current: '',
+    modsAll: [],      // 全量 mod 清单（含启动器没启用的），给勾选用
+    skipped: [],      // 启用了但读不进来的 mod（要如实显示）
+    parsed: null,     // 选中存档的解析结果（玩家/日期/师数/编制）
+    dirSummary: '',   // 存档目录的构成，显示在列表标题上
+    ddOpen: false,    // 存档下拉展不展开
+    filter: '',       // 下拉里的过滤词
+    parsing: false,   // 正在解析（防止连点两次）
+    reached: 0,       // 走到过最远的一步：步骤条的圆点只让回到走过的步骤
+    worldOk: false,   // 当前世界读好了没有：没有就锁着存档区（先世界、后存档）
+    savesLoaded: false  // 存档列表至少列过一次：世界解锁时别用空列表去覆盖"正在列" 
+  };
+
+  // ── 小工具 ────────────────────────────
+  function $(id) { return document.getElementById(id); }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function num(n) { return (n == null ? 0 : n).toLocaleString('zh-CN'); }
+
+  // 宿主把面板放进 sandboxed iframe，alert / confirm / prompt 全被浏览器吞掉，
+  // 点了就像没反应。统一用页面内的提示条代替。
+  function toast(msg, kind) {
+    var el = $('toast');
+    if (!el) return;
+    el.textContent = msg;
+    el.className = 'toast show' + (kind === 'err' ? ' err' : '');
+    clearTimeout(toast._t);
+    toast._t = setTimeout(function () { el.className = 'toast'; },
+                          kind === 'err' ? 6000 : 3200);
+  }
+
+  async function call(entry, args) {
+    var resp = await fetch(RUNS, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plugin_id: pluginId, entry_id: entry, args: args || {} })
+    });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    var j = await resp.json();
+    var rid = j.run_id || j.id;
+    if (!rid) throw new Error('没拿到 run_id');
+    for (var i = 0; i < 300; i++) {
+      await sleep(400);
+      var p = await fetch(RUNS + '/' + rid);
+      if (!p.ok) continue;
+      var rec = await p.json();
+      if (['succeeded', 'failed', 'canceled', 'timeout'].indexOf(rec.status) < 0) continue;
+      if (rec.status !== 'succeeded') throw new Error('调用失败：' + rec.status);
+      var exp = await fetch(RUNS + '/' + rid + '/export');
+      if (!exp.ok) return {};
+      var payload = await exp.json();
+      var items = payload.items || [];
+      var item = items.filter(function (x) { return x.type === 'json' && x.json; })[0] || items[0];
+      var raw = (item && item.json) || {};
+      // 剥掉宿主的 {success, data} 壳
+      while (raw && raw.data && typeof raw.data === 'object' &&
+             ('success' in raw.data || 'error' in raw.data)) raw = raw.data;
+      if (raw && raw.success && raw.data && typeof raw.data === 'object') raw = raw.data;
+      return raw || {};
+    }
+    throw new Error('等太久了');
+  }
+
+  // ── 步骤切换 ──────────────────────────
+  //
+  // 0.12.6：以前只有 go() 能切页，而 go() 只在"下一步"里被调 —— 进了第 1 步
+  // 就再也回不到「开始」。现在记住走到过最远的一步（S.reached），步骤条的圆点
+  // 可以点回走过的任意一步（见 bindSteps）。没走过的点不响应，免得跳过
+  // 「找到游戏 → 选世界 → 读取」的门槛，进到一个空页面。
+  function go(n) {
+    if (n >= 0 && n <= 4) S.reached = Math.max(S.reached || 0, n);
+    ['s0', 's1', 's2', 's3', 's4', 's5', 's6'].forEach(function (id) {
+      var el = $(id);
+      if (el) el.classList.toggle('hidden', Number(id.slice(1)) !== n);
+    });
+    var dots = document.querySelectorAll('.step-dot');
+    for (var i = 0; i < dots.length; i++) {
+      var s = Number(dots[i].dataset.s);
+      dots[i].classList.toggle('on', s === n);
+      dots[i].classList.toggle('done', s < n);
+      dots[i].classList.toggle('reach', s <= (S.reached || 0));
+      if (s === n) dots[i].setAttribute('aria-current', 'step');
+      else dots[i].removeAttribute('aria-current');
+    }
+    $('steps').classList.toggle('hidden', n === 5 || n === 6);
+    // 0.15.2：记住当前视图——面板重开不再被弹回选世界向导（用户修过一次
+    // 被构建覆盖的那个跳回 bug，这次把它做进源码树，构建不会再丢）。
+    try { localStorage.setItem('hoi4_view', String(n)); } catch (e) {}
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  // 步骤条的圆点：点走过的任意一步就回去
+  function bindSteps() {
+    var dots = document.querySelectorAll('.step-dot');
+    for (var i = 0; i < dots.length; i++) {
+      (function (dot) {
+        dot.onclick = function () {
+          var s = Number(dot.dataset.s);
+          if (!(s <= (S.reached || 0))) {
+            toast('还没走到这一步，先按上面的按钮往下走');
+            return;
+          }
+          go(s);
+          if (s === 0 && !S.saves.length) loadSaves();   // 第一次没扫出来，回来时再试一次
+        };
+      })(dots[i]);
+    }
+  }
+
+  // ── 第 1 步 ───────────────────────────
+  function renderGame(g) {
+    S.game = g;
+    // 开始页那一行也要写（以前只有第 1 步的 rows 被写，s0 那行一直挂着"正在找…"）
+    var g0 = $('s0-game');
+    if (g0) {
+      g0.innerHTML = g
+        ? ('<span class="mono">' + esc(g.dir) + '</span>' +
+           (g.version ? ' <span class="chip ok">' + esc(g.version) + '</span>' : ''))
+        : '<span style="color:#b45309">没找到（下一步可以手动指定目录）</span>';
+    }
+    var dir = $('s1-game'), ver = $('s1-ver'), mods = $('s1-mods'), note = $('s1-note');
+    if (!g) {
+      dir.textContent = '没找到';
+      ver.textContent = '—';
+      mods.textContent = '—';
+      note.className = 'note warn';
+      note.innerHTML = '没找到游戏目录。点「手动指定目录」，选到 <span class="mono">Hearts of Iron IV</span> 那一层（里面有 <span class="mono">hoi4.exe</span>）。';
+      $('s1-next').disabled = true;
+      return;
+    }
+    dir.innerHTML = '<span class="mono">' + esc(g.dir) + '</span>';
+    ver.textContent = g.version || '未知';
+    var ms = g.mods || [];
+    if (!ms.length) {
+      mods.innerHTML = '<span class="chip off">没有启用任何 mod</span>';
+    } else {
+      mods.innerHTML = ms.map(function (m) {
+        return '<span class="chip ok">' + esc(m.name) +
+               (m.version ? ' ' + esc(m.version) : '') + '</span>';
+      }).join('');
+    }
+    note.className = 'note';
+    note.textContent = '找到 ' + (ms.length ? ms.length + ' 个启用的 mod' : '原版环境') + '，可以往下走了。';
+    $('s1-next').disabled = false;
+  }
+
+  async function loadSnapshot(gameDir, stay) {
+    var r = await call('world_snapshot', gameDir ? { game_dir: gameDir } : {});
+    var game = (r.game && r.game.game_dirs && r.game.game_dirs[0]) || null;
+    renderGame(game);
+    S.worlds = r.worlds || [];
+    S.current = r.current || '';
+    S.skipped = r.skipped || [];      // 启用了但读不进来的 mod
+    renderWorldGate();                // 世界闸门：存档区锁不锁由它决定
+    // 只有"已经定了用哪份世界"才自动进管理页。有资料库但没指定 current 的
+    // （比如刚加了第二份世界）留在开始页，让他先选一份。
+    if (S.current && S.worlds.length && !gameDir && !stay) {
+      renderWorlds();
+      go(5);          // 已经有资料库，直接进管理页
+    }
+  }
+
+  async function loadPreview() {
+    if (!S.game) return;
+    $('s2-list').innerHTML = '<div class="note">正在清点省和州…</div>';
+    try {
+      var r = await call('world_preview', { game_dir: S.game.dir });
+      S.options = r.options || [];
+      S.modsAll = r.all_mods || [];
+      S.skipped = r.skipped || [];
+      S.selected = Math.max(0, S.options.length - 1);   // 默认选「带 mod」那份
+      renderOptions();
+      renderModPicker();
+    } catch (e) {
+      $('s2-list').innerHTML = '<div class="note err">清点失败：' + esc(e.message) + '</div>';
+    }
+  }
+
+  // 全量 mod 勾选：想读启动器里没启用的 mod（给 TFR 单独建一份数据）用这里
+  function renderModPicker() {
+    var wrap = $('s2-pickwrap'), box = $('s2-mods'), note = $('s2-picknote');
+    if (!wrap || !box) return;
+    if (!S.modsAll.length) { wrap.classList.add('hidden'); return; }
+    wrap.classList.remove('hidden');
+    box.innerHTML = S.modsAll.map(function (m, i) {
+      return '<label class="opt" style="display:flex;gap:8px;align-items:center">' +
+        '<input type="checkbox" data-mi="' + i + '"' + (m.enabled ? ' checked' : '') + '>' +
+        '<span>' + esc(m.name) + (m.enabled ? ' <b>（启动器里已启用）</b>' : '') +
+        '</span></label>';
+    }).join('');
+    var bits = [];
+    if (S.skipped.length) {
+      bits.push('⚠ 有 ' + S.skipped.length + ' 个启用的 mod 读不进来：' +
+        S.skipped.map(function (s) { return esc(s.name) + '（' + esc(s.reason) + '）'; }).join('；'));
+    }
+    note.innerHTML = bits.join('<br>');
+    note.className = bits.length ? 'note err' : 'note hidden';
+  }
+
+  function pickedModNames() {
+    var out = [];
+    document.querySelectorAll('#s2-mods input[data-mi]').forEach(function (el) {
+      if (el.checked) {
+        var m = S.modsAll[parseInt(el.getAttribute('data-mi'), 10)];
+        if (m) out.push(m.name);
+      }
+    });
+    return out;
+  }
+
+  function renderOptions() {
+    var box = $('s2-list');
+    if (!S.options.length) {
+      box.innerHTML = '<div class="note err">这个目录下没有能读的世界。</div>';
+      $('s2-build').disabled = true;
+      return;
+    }
+    $('s2-build').disabled = false;
+    box.innerHTML = S.options.map(function (o, i) {
+      var isMod = (o.mods || []).length > 0;
+      return '<div class="opt' + (i === S.selected ? ' sel' : '') + '" data-i="' + i + '">' +
+        '<div><div class="t">' + esc(o.label) + '</div>' +
+        '<div class="m">' + (isMod ? esc((o.mod_names || []).join('、')) : '不带任何 mod 的原始地图') +
+        (o.error ? '<br><span style="color:#ef4444">' + esc(o.error) + '</span>' : '') +
+        '</div></div>' +
+        '<div class="n">' +
+          '<b>' + num(o.provinces) + '</b>省' +
+          '<b>' + num(o.states) + '</b>州' +
+        '</div></div>';
+    }).join('');
+    Array.prototype.forEach.call(box.querySelectorAll('.opt'), function (el) {
+      el.onclick = function () {
+        S.selected = Number(el.dataset.i);
+        renderOptions();
+      };
+    });
+  }
+
+  // ── 第 3 步：进度 ─────────────────────
+  function applyProgress(b) {
+    if (!b) return;
+    S.build = b;
+    var pct = Math.max(0, Math.min(100, Number(b.percent) || 0));
+    $('s3-fill').style.width = pct + '%';
+    $('s3-pct').textContent = pct.toFixed(0) + '%';
+    $('s3-phase').textContent = b.phase || (b.running ? '读取中…' : '准备中…');
+    if (b.error) {
+      $('s3-log').className = 'note err';
+      $('s3-log').textContent = '出错了：' + b.error;
+    } else if (!b.running && b.ok) {
+      $('s3-log').className = 'note';
+      $('s3-log').textContent = '读好了。';
+    }
+  }
+
+  async function pollBuild() {
+    for (var i = 0; i < 900; i++) {           // 最长约 6 分钟
+      await sleep(500);
+      var b = null;
+      try { b = await call('world_progress'); } catch (e) { continue; }
+      applyProgress(b);
+      if (!b.running) {
+        if (b.ok) {
+          showDone(b);
+          return;
+        }
+        $('s3-log').className = 'note err';
+        $('s3-log').textContent = '出错了：' + (b.error || '未知原因');
+        $('s3-back').disabled = false;
+        return;
+      }
+    }
+    $('s3-log').className = 'note err';
+    $('s3-log').textContent = '等太久了，可能卡住了。';
+    $('s3-back').disabled = false;
+  }
+
+  function showDone(b) {
+    var r = b.result || {};
+    $('s4-name').innerHTML = '<span class="mono">' + esc(b.world_id || '') + '</span>';
+    $('s4-size').textContent = num(r.provinces) + ' 个省 / ' + num(r.states) +
+                               ' 个州 / ' + num(r.countries) + ' 个国家';
+    $('s4-time').textContent = (r.build_seconds || 0) + ' 秒';
+    var warns = b.warnings || [];
+    var wn = $('s4-warn');
+    if (warns.length) {
+      wn.classList.remove('hidden');
+      wn.innerHTML = '<b>说明：</b><ul><li>' + warns.map(esc).join('</li><li>') + '</li></ul>';
+    } else {
+      wn.classList.add('hidden');
+    }
+    go(4);
+    loadSnapshot(undefined, true);   // 只刷新数据，别把完成页顶掉
+  }
+
+  // ── 管理页 ────────────────────────────
+  function renderWorlds() {
+    var box = $('s5-list');
+    if (!S.worlds.length) {
+      box.innerHTML = '<div class="note">还没有任何资料库。点「再读一个世界」开始。</div>';
+      return;
+    }
+    box.innerHTML = S.worlds.map(function (w) {
+      return '<div class="wrow"><div>' +
+        '<div class="t"><span class="dot' + (w.current ? ' on' : '') + '"></span>' + esc(w.label) + '</div>' +
+        '<div class="m">' + num(w.provinces) + ' 省 · ' + num(w.states) + ' 州 · ' +
+        num(w.countries) + ' 国名 · 邻接 ' + num(w.adjacency || 0) + ' 省 · 游戏 ' +
+        esc(w.game_version || '?') + ' · 生成于 ' + esc(w.built_at || '?') +
+        (w.stale ? ' · <b style="color:#d97706">⚠ 文件改过，建议重建</b>' : '') +
+        '</div></div>' +
+        '<div class="btns">' +
+          (w.current ? '<span class="chip ok">当前使用中</span>'
+                     : '<button data-sw="' + esc(w.id) + '">切到这个</button>') +
+          (w.current ? '' : '<button class="danger" data-del="' + esc(w.id) + '">删除</button>') +
+        '</div></div>';
+    }).join('');
+
+    Array.prototype.forEach.call(box.querySelectorAll('[data-sw]'), function (b) {
+      b.onclick = async function () {
+        b.disabled = true;
+        try {
+          await call('world_switch', { world_id: b.dataset.sw });
+          await loadSnapshot();
+        } catch (e) { toast('切换失败：' + e.message, 'err'); }
+        b.disabled = false;
+      };
+    });
+    Array.prototype.forEach.call(box.querySelectorAll('[data-del]'), function (b) {
+      b.onclick = async function () {
+        // confirm() 同样被 iframe 吞掉，改成「再点一次才真删」
+        if (b.dataset.armed !== '1') {
+          if (S.armedDel && S.armedDel !== b) {
+            S.armedDel.dataset.armed = '';
+            S.armedDel.textContent = '删除';
+          }
+          b.dataset.armed = '1';
+          b.textContent = '再点一次删除';
+          S.armedDel = b;
+          toast('再点一次就真的删掉这份资料库（随时可以重读）');
+          return;
+        }
+        b.dataset.armed = '';
+        b.textContent = '删除';
+        S.armedDel = null;
+        b.disabled = true;
+        try {
+          await call('world_delete', { world_id: b.dataset.del });
+          await loadSnapshot();
+        } catch (e) { toast('删除失败：' + e.message, 'err'); }
+        b.disabled = false;
+      };
+    });
+  }
+
+  // ── 事件绑定 ──────────────────────────
+  // ── 游戏视图（0.15.2）：接管师表 + 画前线 ─────────
+  async function loadGameView() {
+    var info = $('s6-info');
+    var err = $('s6-err');
+    var box = $('s6-table');
+    if (info) info.textContent = '读取中…';
+    if (err) { err.className = 'note hidden'; err.textContent = ''; }
+    var r = await call('game_view', {});
+    if (!r.connected) {
+      if (info) info.textContent = '游戏没连上';
+      if (err) { err.className = 'note err'; err.textContent = r.error || ''; }
+      if (box) box.innerHTML = '';
+      return;
+    }
+    if (info) {
+      info.textContent = '已连接（玩家 ' + (r.player || '—') +
+        '，接管 ' + (r.roster_count || 0) + ' 师）';
+    }
+    if (r.error && err) {
+      err.className = 'note warn';
+      err.textContent = r.error;
+    }
+    var rows = (r.units || []).map(function (u) {
+      return '<tr><td style="padding:4px 8px">' + esc(u.name || '—') +
+        '</td><td style="padding:4px 8px">' + esc(u.army || '—') +
+        '</td><td style="padding:4px 8px" class="mono">省' +
+        esc(String(u.prov)) + '</td></tr>';
+    });
+    if (box) {
+      box.innerHTML = rows.length
+        ? '<table style="width:100%;border-collapse:collapse">' +
+          '<thead><tr><th align="left" style="padding:4px 8px">师</th>' +
+          '<th align="left" style="padding:4px 8px">集团军</th>' +
+          '<th align="left" style="padding:4px 8px">位置</th></tr></thead>' +
+          '<tbody>' + rows.join('') + '</tbody></table>'
+        : '<div class="note">接管表是空的——对猫娘说「接管第X集团军」把师并进来。</div>';
+    }
+  }
+
+  function bind() {
+    $('s1-rescan').onclick = function () { go(1); loadSnapshot().catch(function (e) { toast(e.message, 'err'); }); };
+    $('s1-manual').onclick = function () {
+      // 不能用 prompt()：面板在 sandboxed iframe 里，浏览器直接吞掉弹窗，看着就像"没反应"
+      var row = $('s1-manrow');
+      if (!row) return;
+      row.classList.remove('hidden');
+      var inp = $('s1-maninput');
+      if (inp) { inp.value = S.game ? S.game.dir : ''; inp.focus(); inp.select(); }
+    };
+    $('s1-manok').onclick = function () {
+      var inp = $('s1-maninput');
+      var p = inp ? inp.value.trim() : '';
+      if (!p) return;
+      $('s1-manrow').classList.add('hidden');
+      loadSnapshot(p).catch(function (e) { toast('读取失败：' + e.message, 'err'); });
+    };
+    $('s1-mancancel').onclick = function () {
+      $('s1-manrow').classList.add('hidden');
+    };
+    $('s1-next').onclick = function () {
+      if (!S.game) return;
+      go(2);
+      loadPreview();
+    };
+    $('s2-back').onclick = function () { go(1); };
+    var startBuild = async function (payload) {
+      $('s3-fill').style.width = '0%';
+      $('s3-pct').textContent = '0%';
+      $('s3-phase').textContent = '准备中…';
+      $('s3-log').className = 'note';
+      $('s3-log').textContent = '读地图是这次最慢的一步，扫完就快了。';
+      $('s3-back').disabled = true;
+      await call('world_build', payload);
+      go(3);
+      pollBuild();
+    };
+    if ($('s2-pickbuild')) {
+      $('s2-pickbuild').onclick = async function () {
+        var names = pickedModNames();
+        $('s2-pickbuild').disabled = true;
+        try {
+          // 一个都不勾就是读原版——这也是一种合法选择，别拦
+          await startBuild({ game_dir: S.game.dir, mod_names: names });
+        } catch (e) {
+          toast('启动失败：' + e.message, 'err');
+        }
+        $('s2-pickbuild').disabled = false;
+      };
+    }
+    $('s2-build').onclick = async function () {
+      var opt = S.options[S.selected];
+      if (!opt) return;
+      if (opt.error) { toast('这份读不了：' + opt.error, 'err'); return; }
+      $('s2-build').disabled = true;
+      try {
+        var mods = (opt.mods || []).map(function (_, i) { return i + 1; });
+        await startBuild({ game_dir: S.game.dir, mod_indexes: mods });
+      } catch (e) {
+        toast('启动失败：' + e.message, 'err');
+      }
+      $('s2-build').disabled = false;
+    };
+    $('s3-back').onclick = function () { go(2); };
+    // 读完世界：回开始页接着选存档（这是新的顺序：世界 → 存档 → 启动）
+    $('s4-done').onclick = function () {
+      loadSnapshot(undefined, true).then(function () {
+        renderWorldGate();
+        go(0);
+        toast('世界读好了。现在选这局的存档，再「开始启动」');
+      }).catch(function (e) { toast('刷新状态失败：' + e.message, 'err'); go(0); });
+    };
+    $('s4-manage').onclick = function () { loadSnapshot().then(function () { renderWorlds(); go(5); }); };
+    $('s5-add').onclick = function () { go(1); };
+    $('s5-resave').onclick = function () { go(0); loadSaves(); };
+    // 「回到引导」= 回开始页（那里现在是世界 + 存档 + 启动一条龙），不是去第 1 步
+    $('s5-back').onclick = function () { renderWorldGate(); go(0); };
+
+    // ── 游戏视图（0.15.2）──
+    $('nav-game').onclick = function () {
+      go(6);
+      loadGameView().catch(function (e) { toast(e.message, 'err'); });
+    };
+    $('s6-refresh').onclick = function () {
+      loadGameView().catch(function (e) { toast(e.message, 'err'); });
+    };
+    $('s6-back').onclick = function () { go(0); loadSaves(); };
+    $('s6-draw').onclick = async function () {
+      var t = (($('s6-target') || {}).value || '').trim();
+      if (!t) { toast('填目标国名，比如「波兰」', 'err'); return; }
+      var btn = $('s6-draw');
+      btn.disabled = true;
+      try {
+        var r0 = await call('draw_front', { target: t });
+        if (!r0.started) {
+          toast(r0.error || '启动失败', 'err');
+          btn.disabled = false;
+          return;
+        }
+        // 后台编排（0.15.5）：轮询进度，完成刷师表
+        for (var i = 0; i < 300; i++) {
+          await sleep(1000);
+          var st = await call('draw_front_status', {});
+          if (st.progress) { toast(st.progress); }
+          if (!st.running) {
+            btn.disabled = false;
+            if (st.error) { toast(st.error, 'err'); }
+            else {
+              toast('编排完成：' + (((st.result || {}).drawn) || 0) + ' 条前线已画');
+            }
+            loadGameView().catch(function () {});
+            return;
+          }
+        }
+        btn.disabled = false;
+        toast('编排等太久了（后台还在跑，稍后刷新看结果）', 'err');
+      } catch (e) {
+        btn.disabled = false;
+        toast(e.message, 'err');
+      }
+    };
+    // 第 1 步以前没有"上一步"，只能一路往前，回不到选存档 —— 补一个
+    if ($('s1-back')) $('s1-back').onclick = function () { go(0); };
+    bindSteps();
+  }
+
+  // ── 第 0 步：世界 → 存档 → 启动 ──────────
+  //
+  // 三条纪律（前两条是被用户直接指着鼻子骂出来的）：
+  //   1) 存档一百多份，全平铺在页面上根本找不到自己要的那份 → 收进下拉，
+  //      顺带能打字过滤（名字 / 玩家 / 年份都算）
+  //   2) 选中 ≠ 解析。解析一份 100 MB 的档要二三十秒，不能"手指一碰就开始闷头读"，
+  //      要留一个明确的「解析这份存档」按键，用户按下去才动手
+  //   3) 顺序不能反：先把世界读好（= 先定 mod），再选存档启动 —— 0.12.7 改的
+  // ── 世界闸门：没读世界就不让选存档（0.12.7） ──────────
+  //
+  // 用户原话：「界面应该先做解析世界，解析完世界才能选存档启动，这样才符合
+  // 先选 mod 再开游戏的正常操作顺序」。所以开始页的顺序改成
+  // 世界 → 存档 → 启动，世界那一块没就绪时，存档区整块锁住。
+  //
+  // "世界就绪"的判据是「有一份被设为当前的世界」（S.worlds 里 current=true），
+  // 不是"有资料库" —— 有三份但没指定用哪份，等于不知道这局叫什么名字。
+  function currentWorld() {
+    for (var i = 0; i < S.worlds.length; i++) {
+      if (S.worlds[i].current) return S.worlds[i];
+    }
+    return null;
+  }
+
+  // 按钮状态只在这里算：以前 pickSave / loadSaves / parseSelected 各写一遍
+  // disabled，加了世界闸门之后三处必然打架
+  function syncButtons() {
+    var s = S.saves[S.selectedSave];
+    var canParse = !!S.worldOk && !!s && !s.error && !S.parsing;
+    var b = $('s0-parse');
+    if (b) b.disabled = !canParse;
+    var g = $('s0-go');
+    if (g) g.disabled = !(S.worldOk && S.parsed && s && !s.error);
+  }
+
+  function renderWorldGate() {
+    var w = currentWorld();
+    var ok = !!w;
+    S.worldOk = ok;
+
+    var nameEl = $('s0-world-name');
+    var metaEl = $('s0-world-meta');
+    var badge = $('s0-world-badge');
+    var warn = $('s0-world-warn');
+    var readBtn = $('s0-world-read');
+    var sec = $('s0-savesec');
+    var lock = $('s0-savelock');
+    if (!nameEl) return;
+
+    var lines = [];
+    if (!ok) {
+      nameEl.textContent = '还没读过世界';
+      metaEl.textContent = S.worlds.length
+        ? ('资料库里有 ' + S.worlds.length + ' 份，但还没定用哪一份。')
+        : ('这张地图还没读进资料库。不读的话我不知道你的省、州、国各叫什么，' +
+           '后面说的地名全是原版的。');
+      badge.className = 'chip off';
+      badge.textContent = '待读取';
+      if (readBtn) readBtn.textContent = S.worlds.length ? '去选一份 →' : '读取世界 →';
+      warn.classList.add('hidden');
+    } else {
+      var st = w.mod_state || {};
+      var same = st.same !== false;
+      nameEl.textContent = w.label || w.id;
+      metaEl.innerHTML = num(w.provinces) + ' 省 · ' + num(w.states) + ' 州 · ' +
+        num(w.countries) + ' 国名 · 游戏 ' + esc(w.game_version || '?') +
+        ' · 建于 ' + esc(w.built_at || '?') +
+        '<br><span class="mono">' + esc(w.id) + '</span>';
+      badge.className = 'chip ' + (same ? 'ok' : 'warn');
+      badge.textContent = same ? '跟当前 mod 一致' : 'mod 对不上';
+
+      // 这里说清"差在哪"：世界按什么建的、你现在启用什么。不说清就是"莫名其妙"
+      if (!same) {
+        var a = (st.world || []).join(' + ') || '原版';
+        var b = (st.enabled || []).join(' + ') || '原版';
+        if ((st.missing || []).length) {
+          lines.push('<b>世界没读进去：</b>' + esc(st.missing.join('、')) +
+                     '（世界是按「' + esc(a) + '」建的，你现在启用的是「' + esc(b) + '」）');
+        }
+        if ((st.extra || []).length) {
+          lines.push('<b>世界多出来：</b>' + esc(st.extra.join('、')) +
+                     '（你这次启动没启用它，世界是按「' + esc(a) + '」建的）');
+        }
+        lines.push('不影响启动，只是省名/州名可能对不上。要准就按上面那个键重读一遍。');
+      }
+      if (S.skipped && S.skipped.length) {
+        lines.push('<b>启用了但读不进来：</b>' + S.skipped.map(function (s) {
+          return esc(s.name || '(无名)') + '（' + esc(s.reason || '') + '）';
+        }).join('；') + '。这几个 mod 的地图改动不会进资料库。');
+      }
+      if (w.stale) lines.push('世界文件在生成之后被改过，建议重读一遍。');
+      (w.warnings || []).forEach(function (t) { lines.push(esc(t)); });
+
+      if (lines.length) {
+        warn.innerHTML = lines.join('<br>');
+        warn.classList.remove('hidden');
+      } else {
+        warn.classList.add('hidden');
+      }
+      if (readBtn) readBtn.textContent = '重新读一遍世界';
+    }
+
+    // 锁 / 解锁存档区
+    if (sec) sec.classList.toggle('locked', !ok);
+    if (lock) lock.classList.toggle('hidden', ok);
+    var ddbtn = $('s0-ddbtn');
+    if (ddbtn) ddbtn.disabled = !ok;
+    if (!ok) {
+      // 锁着的时候"共 129 份 / 挑一份存档"这些话是矛盾的，先收起来
+      var cnt0 = $('s0-count');
+      if (cnt0) cnt0.textContent = '';
+      var info0 = $('s0-info');
+      if (info0) { info0.className = 'note'; info0.textContent = ''; }
+    } else if (S.savesLoaded) {
+      renderSaves();          // 解锁后把份数、选中状态补回来（还没列完就别覆盖"正在列"）
+    }
+    syncButtons();
+  }
+
+  // 点开存档下拉（世界没读就不给开）
+  function ddOpen(on) {
+    if (on && !S.worldOk) {
+      toast('先读完世界再选存档——顺序是先 mod / 世界，再开这局');
+      return;
+    }
+    S.ddOpen = !!on;
+    var dd = $('s0-dd'), panel = $('s0-ddpanel'), btn = $('s0-ddbtn');
+    if (dd) dd.classList.toggle('open', S.ddOpen);
+    if (panel) panel.classList.toggle('hidden', !S.ddOpen);
+    if (btn) btn.setAttribute('aria-expanded', S.ddOpen ? 'true' : 'false');
+    if (!S.ddOpen) return;
+    // 每次展开都从干净的全量表开始（上次的过滤词留着会让人以为存档少了）
+    S.filter = '';
+    var f = $('s0-filter');
+    if (f) f.value = '';
+    renderSaves();
+    // 把已选中的那行滚到看得见的地方，不然 129 行要在里面翻半天
+    try {
+      var sel = document.querySelector('#s0-saves .dd-item.sel');
+      if (sel && sel.scrollIntoView) sel.scrollIntoView({ block: 'nearest' });
+    } catch (e) { /* 老浏览器没有 scrollIntoView 的 options，忽略 */ }
+  }
+
+  // 触发条上那行小字：玩家 · 日期 · 版本 · 大小（目录在下面用 chip 显示，别重复两遍）
+  function saveMetaText(s) {
+    if (!s) return '';
+    if (s.error) return '读不了：' + s.error;
+    var bits = [];
+    if (s.player) bits.push(s.player);
+    if (s.date_text) bits.push(s.date_text);
+    if (s.version) bits.push(s.version);
+    if (s.size_mb != null) bits.push(s.size_mb + ' MB');
+    return bits.join(' · ');
+  }
+
+  function setParseLabel(done) {
+    var b = $('s0-parse');
+    if (b) b.textContent = done ? '重新解析' : '解析这份存档';
+  }
+
+  function renderSaves() {
+    var box = $('s0-saves');
+    var cnt = $('s0-count');
+    var cur = (S.selectedSave >= 0 && S.saves[S.selectedSave]) || null;
+
+    // 折叠着的那一条：选中谁就写谁，没选就写"挑一份"
+    var nameEl = $('s0-picked'), metaEl = $('s0-pickmeta');
+    if (nameEl) {
+      nameEl.textContent = !S.worldOk
+        ? '先读世界'
+        : (cur ? cur.name : (S.saves.length ? '还没选存档' : '没找到存档'));
+    }
+    if (metaEl) {
+      var meta = cur ? saveMetaText(cur) : '';
+      if (cur && cur.dir_label) meta += ' · ' + cur.dir_label;
+      metaEl.textContent = !S.worldOk
+        ? '世界读完这里才能选'
+        : (cur ? meta
+               : (S.saves.length ? '点这里挑一份（共 ' + S.saves.length + ' 份）'
+                                 : '存档目录里一份都没有'));
+    }
+    if (cnt) {
+      // 世界没读完时别报"共 129 份"—— 那会儿存档区是锁着的，说了也没用
+      cnt.textContent = (S.worldOk && S.saves.length)
+        ? ('共 ' + S.saves.length + ' 份，按修改时间倒序（' + (S.dirSummary || '') + '）')
+        : '';
+    }
+
+    // 份数多的时候给个过滤框，不然滚 129 行也是受罪
+    var fw = $('s0-filterwrap');
+    if (fw) fw.classList.toggle('hidden', S.saves.length <= 8);
+
+    if (!S.saves.length) {
+      box.innerHTML = '<div class="dd-empty">没找到任何存档。先让游戏存一次档，' +
+                      '或者确认游戏的「存档目录」在哪。</div>';
+      return;
+    }
+
+    var kw = (S.filter || '').trim().toLowerCase();
+    var rows = [];
+    S.saves.forEach(function (s, i) {
+      if (kw) {
+        var hay = [s.name, s.player, s.date_text, s.version, s.dir_label,
+                   s.binary ? '二进制' : ''].join(' ').toLowerCase();
+        if (hay.indexOf(kw) < 0) return;
+      }
+      rows.push(i);
+    });
+
+    if (!rows.length) {
+      box.innerHTML = '<div class="dd-empty">没有匹配「' + esc(S.filter) + '」的存档</div>';
+      return;
+    }
+
+    box.innerHTML = rows.map(function (i) {
+      var s = S.saves[i];
+      var tags = '<span class="chip">' + esc(s.dir_label || '存档目录') + '</span>';
+      if (s.binary) tags += '<span class="chip off">二进制</span>';
+      if (s.error) tags += '<span class="chip off">读不了</span>';
+      return '<div class="dd-item' + (i === S.selectedSave ? ' sel' : '') +
+        (s.error ? ' off' : '') + '" data-sv="' + i + '" role="option">' +
+        '<span class="dd-tick">' + (i === S.selectedSave ? '✓' : '') + '</span>' +
+        '<div class="dd-main">' +
+          '<div class="t">' + esc(s.name) + '</div>' +
+          '<div class="m">' + esc(saveMetaText(s)) + '</div>' +
+          '<div class="m">' + tags + '</div>' +
+        '</div></div>';
+    }).join('');
+
+    Array.prototype.forEach.call(box.querySelectorAll('[data-sv]'), function (el) {
+      el.onclick = function () { pickSave(Number(el.dataset.sv)); };
+    });
+  }
+
+  // 选中提示只在这里写：世界没读完就留白（否则会跟世界卡的"先读世界"打架）
+  function renderSaveHint() {
+    var box = $('s0-info');
+    if (!box) return;
+    if (!S.worldOk) { box.className = 'note'; box.textContent = ''; return; }
+    if (S.parsed) { renderParse({ ok: true, info: S.parsed }); return; }
+    var keep = S.saves[S.selectedSave];
+    box.className = 'note';
+    box.innerHTML = keep
+      ? ('已选中 <b>' + esc(keep.name) + '</b>。点「解析这份存档」，' +
+         '我先看一眼这是哪一局（玩家国、日期、多少师）。')
+      : '在上面的下拉里选一份存档，再点「解析这份存档」——解析完才能「开始启动」。';
+  }
+
+  // 选一份：只改选择，不解析。解析由用户自己按那个键。
+  function pickSave(idx) {
+    var s = S.saves[idx];
+    if (!s) return;
+    if (!S.worldOk) {          // 世界没读：不让选（顺序是先世界、后存档）
+      toast('先读完世界，再选存档');
+      return;
+    }
+    S.selectedSave = idx;
+    S.save = s.path;
+    ddOpen(false);
+    // 换了一份，上一份的解析结果就不能算在这个头上了
+    if (!S.parsed || S.parsed.save !== s.path) S.parsed = null;
+    renderSaves();
+
+    if (s.error) {
+      setParseLabel(false);
+      $('s0-info').className = 'note err';
+      $('s0-info').innerHTML = '<b>这份读不了：</b>' + esc(s.error);
+      syncButtons();
+      return;
+    }
+
+    if (S.parsed) {
+      setParseLabel(true);
+      renderParse({ ok: true, info: S.parsed });
+    } else {
+      setParseLabel(false);
+      renderSaveHint();
+    }
+    syncButtons();
+  }
+
+  async function loadSaves() {
+    $('s0-saves').innerHTML = '<div class="note">正在列存档…（只读文件头，很快）</div>';
+    var cnt = $('s0-count');
+    if (cnt) cnt.textContent = '';
+    try {
+      var r = await call('startup_saves', { game_dir: (S.game && S.game.dir) || '' });
+      S.saves = r.saves || [];
+      S.savesLoaded = true;
+      S.dirSummary = (r.dirs || []).map(function (d) {
+        return (d.label || d.dir) + ' ' + d.count + ' 份';
+      }).join(' / ');
+      if (r.truncated) S.dirSummary += '（只显示前 ' + r.count + ' 份）';
+      // 刷新列表时尽量保住原来的选择；第一次进来不替用户选（选了就得解析，那是她的决定）
+      if (S.selectedSave >= S.saves.length) S.selectedSave = -1;
+      var keep = (S.selectedSave >= 0) ? S.saves[S.selectedSave] : null;
+      S.save = keep ? keep.path : '';
+      if (!keep || (S.parsed && S.parsed.save !== S.save)) S.parsed = null;
+      renderSaves();
+      setParseLabel(!!S.parsed);
+      renderSaveHint();
+      syncButtons();
+    } catch (e) {
+      $('s0-saves').innerHTML = '<div class="dd-empty">列存档失败：' +
+        esc(e.message) + '</div>';
+    }
+  }
+
+  // 解析结果卡：哪一局、哪一年、多少师。解析没成功就不让「开始启动」。
+  function renderParse(p) {
+    var box = $('s0-info');
+    if (!box) return;
+    if (p && p.running) {
+      box.className = 'note';
+      box.innerHTML = '解析中 ' + Math.round(p.percent || 0) + '% · ' +
+        esc(p.phase || '') + '　<span class="mono">大存档要 30 秒上下，别关面板</span>';
+      $('s0-parse').textContent = '解析中…';
+      syncButtons();
+      return;
+    }
+    if (p && p.error) {
+      box.className = 'note err';
+      box.innerHTML = '<b>这份解析不了：</b>' + esc(p.error);
+      setParseLabel(false);
+      syncButtons();
+      return;
+    }
+    var inf = (p && p.info) || S.parsed;
+    if (!inf) { box.className = 'note'; box.textContent = ''; syncButtons(); return; }
+    setParseLabel(true);
+    box.className = 'note ok';
+    box.innerHTML =
+      '<div class="row"><span class="k">玩家</span><span class="v">' +
+        esc(inf.player_name || inf.player || '?') +
+        (inf.player ? ' <span class="mono">' + esc(inf.player) + '</span>' : '') + '</span></div>' +
+      '<div class="row"><span class="k">日期</span><span class="v">' +
+        esc(inf.date_text || '?') + '</span></div>' +
+      '<div class="row"><span class="k">版本</span><span class="v">存档 ' +
+        esc(inf.save_version || '?') + ' / 游戏 ' + esc(inf.game_version || '?') +
+        '</span></div>' +
+      '<div class="row"><span class="k">规模</span><span class="v">' +
+        num(inf.states) + ' 州 · ' + num(inf.countries) + ' 国名 · ' +
+        num(inf.divisions) + ' 个师 · ' + num(inf.armies) + ' 个集团军' +
+        (inf.army_groups ? '（' + num(inf.army_groups) + ' 个集团军群）' : '') +
+        '</span></div>' +
+      '<div class="row"><span class="k">用时</span><span class="v">' +
+        (inf.size_mb || '?') + ' MB，解析 ' + (inf.seconds != null ? inf.seconds : (p && p.seconds) || '?') +
+        ' 秒</span></div>';
+  }
+
+  async function parseSelected() {
+    var s = S.saves[S.selectedSave];
+    if (!S.worldOk) { toast('先把世界读完，再来解析存档'); return; }
+    if (!s) { toast('先在上面的下拉里挑一份存档'); return; }
+    if (S.parsing) return;                       // 连点两次会起两个后台线程
+    S.parsing = true;
+    S.parsed = null;
+    $('s0-go').disabled = true;
+    renderParse({ running: true, percent: 0, phase: '准备' });
+    try {
+      try {
+        await call('startup_parse', {
+          save_path: s.path,
+          game_dir: (S.game && S.game.dir) || ''
+        });
+      } catch (e) {
+        renderParse({ error: '发起解析失败：' + e.message });
+        return;
+      }
+      for (var i = 0; i < 600; i++) {
+        await sleep(500);
+        var p = null;
+        try { p = await call('startup_parse_progress'); } catch (e) { continue; }
+        renderParse(p);
+        if (!p.running) {
+          if (p.ok) {
+            S.parsed = p.info || {};
+            if (!S.parsed.seconds && p.seconds) S.parsed.seconds = p.seconds;
+            syncButtons();
+            renderSaves();        // 触发条上的小字跟着刷一遍
+          }
+          return;
+        }
+      }
+      renderParse({ error: '解析等太久了，可能卡住了' });
+    } finally {
+      S.parsing = false;
+      if (S.parsed) setParseLabel(true);
+      syncButtons();
+    }
+  }
+
+  function applyStart(p) {
+    S.startup = p;
+    var wrap = $('s0-bar-wrap');
+    if (!p.running && !p.ready && !p.error) { wrap.classList.add('hidden'); return; }
+    wrap.classList.remove('hidden');
+    $('s0-bar').style.width = Math.max(0, Math.min(100, p.percent || 0)) + '%';
+    $('s0-phase').textContent = (p.phase || '') + '  ' +
+      Math.round(p.percent || 0) + '%';
+    $('s0-steps').innerHTML = (p.steps || []).map(function (s) {
+      return '<li class="' + (s.ok ? 'ok' : 'bad') + '">' +
+        (s.ok ? '✓ ' : '✗ ') + esc(s.name) +
+        (s.note ? ' <span class="mono">' + esc(s.note) + '</span>' : '') + '</li>';
+    }).join('');
+    if (p.error) {
+      $('s0-note').className = 'note err';
+      $('s0-note').innerHTML = '<b>卡住了：</b>' + esc(p.error);
+    } else if (p.ready) {
+      $('s0-note').className = 'note ok';
+      var ws = (p.warnings || []).map(esc).join('<br>');
+      $('s0-note').innerHTML = '<b>接上了。</b> ' + esc(p.save_label || '') +
+        (p.world ? '，世界数据 <span class="mono">' + esc(p.world) + '</span>' : '') +
+        (ws ? '<br><span class="warntext">' + ws + '</span>' : '');
+    } else {
+      $('s0-note').className = 'note';
+      $('s0-note').textContent = '正在启动…（读大存档要 30~60 秒，别关面板）';
+    }
+  }
+
+  async function pollStart() {
+    for (var i = 0; i < 600; i++) {          // 最长约 5 分钟
+      await sleep(500);
+      var p = null;
+      try { p = await call('startup_progress'); } catch (e) { continue; }
+      applyStart(p);
+      if (!p.running) {
+        $('s0-go').disabled = false;
+        if (p.ready) {
+          S.ready = true;
+          // 接上之后把资料库状态也刷一遍，再放她去用
+          await loadSnapshot(undefined, true);
+          $('s0-note').innerHTML += '<br><br><b>现在可以用了。</b>' +
+            '去「我的资料库」看看，或者直接回聊天窗口下令。';
+          // 0.15.4：启动完成不再跳资料库/找游戏——直接进游戏视图
+          // （用户修过一次被构建覆盖的跳转，这次做进源码树）
+          go(6);
+          loadGameView().catch(function () {});
+          return;
+        }
+        return;
+      }
+    }
+    $('s0-note').className = 'note err';
+    $('s0-note').textContent = '等太久了，可能卡住了。';
+  }
+
+  async function startUp() {
+    if (!S.worldOk) { toast('先把世界读完，再启动——顺序是世界 → 存档 → 启动'); return; }
+    if (!S.save) return;
+    $('s0-go').disabled = true;
+    $('s0-note').className = 'note';
+    $('s0-note').textContent = '开始启动…';
+    try {
+      await call('startup_run', {
+        save_path: S.save,
+        game_dir: (S.game && S.game.dir) || ''
+      });
+    } catch (e) {
+      $('s0-note').className = 'note err';
+      $('s0-note').textContent = '启动失败：' + e.message;
+      $('s0-go').disabled = false;
+      return;
+    }
+    pollStart();
+  }
+
+  // ── 启动 ──────────────────────────────
+  $('s0-go').onclick = function () { startUp(); };
+  $('s0-refresh').onclick = function () { loadSaves(); };
+  // 解析是单独一个键：选了不等于要读，用户按了才读
+  $('s0-parse').onclick = function () { parseSelected(); };
+  $('s0-worlds').onclick = function () {
+    if (!S.worlds.length) { toast('还没有任何资料库，先读一份世界'); return; }
+    renderWorlds();
+    go(5);
+  };
+
+  // 世界卡的主键：没有世界 → 从头走一遍；已有世界 → 直接去重选/重读
+  $('s0-world-read').onclick = function () {
+    if (!S.game) { go(1); return; }        // 连游戏目录都没有，先找游戏
+    if (!S.worlds.length) { go(1); return; }
+    go(2);                                  // 有资料库：直接去选世界 / 重新读
+    loadPreview().catch(function (e) { toast('清点世界失败：' + e.message, 'err'); });
+  };
+
+  // 下拉：点触发条展开/收起；点页面别处、按 Esc 都收回去
+  $('s0-ddbtn').onclick = function (e) {
+    if (e && e.stopPropagation) e.stopPropagation();
+    ddOpen(!S.ddOpen);
+  };
+  $('s0-ddpanel').onclick = function (e) {
+    if (e && e.stopPropagation) e.stopPropagation();   // 点面板里不算"点外面"
+  };
+  $('s0-filter').oninput = function (e) {
+    S.filter = (e && e.target) ? e.target.value : $('s0-filter').value;
+    renderSaves();
+  };
+  document.addEventListener('click', function (e) {
+    if (!S.ddOpen) return;
+    var dd = $('s0-dd');
+    if (dd && dd.contains && e && e.target && dd.contains(e.target)) return;
+    ddOpen(false);
+  });
+  document.addEventListener('keydown', function (e) {
+    if (S.ddOpen && e && (e.key === 'Escape' || e.key === 'Esc')) ddOpen(false);
+  });
+
+  async function boot() {
+    // 新顺序（0.12.7）：世界 → 存档 → 启动。
+    // 0.15.2：上次停在游戏视图（s6）就直接回游戏视图——不再跳回选世界
+    // 向导（用户修过一次被构建覆盖的跳回 bug，这次做进源码树）。
+    var savedView = null;
+    try { savedView = Number(localStorage.getItem('hoi4_view')); } catch (e) {}
+    if (savedView === 6) {
+      go(6);
+      loadGameView().catch(function () {});
+    } else {
+      go(0);
+    }
+    window.scrollTo(0, 0);   // 别让 iframe 带着上次的滚动位置进来
+    renderWorldGate();
+    loadSnapshot(undefined, true).catch(function () {});
+    loadSaves();
+    try {
+      var st = await call('startup_status');
+      S.ready = !!st.ready;
+      if (st.ready) {
+        // 只写摘要，不搬 steps：那是**上一次**启动的清单，里面可能是旧版本
+        // 留下的红叉（比如 0.12.7 之前那句假的"缺 mod"），重开面板看见会以为又坏了
+        S.ready = true;
+        $('s0-note').className = 'note ok';
+        $('s0-note').innerHTML = '<b>已经接上了。</b> ' + esc(st.save_label || '') +
+          (st.world ? '，世界数据 <span class="mono">' + esc(st.world) + '</span>' : '') +
+          '<br><br>要换一局就在下面重新选一份存档。';
+      } else if (st.running) {          // 上次没跑完（面板关了又开）
+        applyStart(st);
+        pollStart();
+      }
+    } catch (e) {
+      // 闸门问不到就当没接上，别把人挡在错误页外面
+    }
+  }
+
+  bind();
+  boot().catch(function (e) {
+    renderGame(null);
+    $('s1-note').className = 'note err';
+    $('s1-note').textContent = '读不到插件状态：' + e.message;
+  });
+})();
+</script>
 </body>
 </html>

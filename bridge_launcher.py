@@ -65,9 +65,28 @@ def dll_path() -> Path:
 
 
 def find_pid(exe_name: str = EXE_NAME) -> int:
-    """找游戏进程 PID。用 tasklist 而不是 WMI：不引第三方依赖，快。"""
+    """找游戏进程 PID。先 tasklist，找不到再走 toolhelp 兜底。
+
+    两条路都留着是有原因的：tasklist 依赖子进程 + GBK 输出（被安全软件拦、被改
+    系统区域设置、PATH 里没有 System32 都会悄悄返回空），toolhelp 是纯
+    CreateToolhelp32Snapshot，更原始也更难失效。**"游戏开着还报找不到 hoi4.exe"
+    这一类问题，大半就出在只留了一条路。**（0.12.5 用户报的那次是另一回事：
+    判定键写错，见 panel._wait_game_proc。）
+    """
     if os.name != "nt":
         return 0
+    pid = _find_pid_tasklist(exe_name)
+    if pid:
+        return pid
+    try:
+        from .gameguard import _find_pid as _find_pid_toolhelp
+
+        return int(_find_pid_toolhelp(exe_name) or 0)
+    except Exception:  # noqa: BLE001 兜底也失败才算真没有
+        return 0
+
+
+def _find_pid_tasklist(exe_name: str) -> int:
     try:
         out = subprocess.run(
             ["tasklist", "/FI", f"IMAGENAME eq {exe_name}", "/FO", "CSV", "/NH"],

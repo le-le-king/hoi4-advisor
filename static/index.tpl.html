@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>世界资料库 · 钢四参谋</title>
+<link rel="stylesheet" href="style.css?v=4">
+</head>
+<body>
+<div class="shell">
+
+  <div class="head">
+    <h1>世界资料库<span id="build-tag" style="font-size:11px;color:#98a2b3;font-weight:400;margin-left:8px">v0.13.2</span>
+      <button class="ghost" id="nav-game" style="float:right;font-size:13px">游戏面板</button></h1>
+    <p>让她认识你这局游戏的地图：多少省、多少州、都叫什么名字。</p>
+  </div>
+
+  <!-- 走过来的步骤能点回去（0.12.6）：没到过的点不响应，免得跳过门槛 -->
+  <div class="steps" id="steps">
+    <div class="step-dot on" data-s="0" role="button" title="回到开始"><b>0</b>开始</div>
+    <i class="step-sep"></i>
+    <div class="step-dot" data-s="1" role="button" title="找到游戏"><b>1</b>找到游戏</div>
+    <i class="step-sep"></i>
+    <div class="step-dot" data-s="2" role="button" title="选世界"><b>2</b>选世界</div>
+    <i class="step-sep"></i>
+    <div class="step-dot" data-s="3" role="button" title="读取"><b>3</b>读取</div>
+    <i class="step-sep"></i>
+    <div class="step-dot" data-s="4" role="button" title="完成"><b>4</b>完成</div>
+  </div>
+
+  <!-- ══════════ 第 0 步：开始（先世界，后存档） ══════════ -->
+  <section class="card" id="s0">
+    <h2>先读世界，再选存档</h2>
+    <p class="hint">顺序跟你在游戏里做的事一样：<b>先在启动器把 mod 挑好</b> → 我读一遍这张地图
+      （省、州、国名）→ <b>再选这局要用的存档</b>启动。世界没读之前，存档先不让选。</p>
+
+    <div class="row"><span class="k">游戏</span><span class="v" id="s0-game">正在找…</span></div>
+
+    <!-- ① 世界：没有它就不知道这局的省/州叫什么 -->
+    <div class="wgate" id="s0-wgate">
+      <div class="wgate-top">
+        <div class="wgate-main">
+          <div class="wgate-t" id="s0-world-name">正在读世界…</div>
+          <div class="wgate-m" id="s0-world-meta">—</div>
+        </div>
+        <span class="chip" id="s0-world-badge"></span>
+      </div>
+      <div class="wgate-warn hidden" id="s0-world-warn"></div>
+      <div class="acts">
+        <button class="ghost" id="s0-world-read">读取世界 →</button>
+      </div>
+    </div>
+
+    <!-- ② 存档：世界没读完之前锁着 -->
+    <div class="note" id="s0-savelock">先读完世界，这里才能选存档。
+      点上面的「读取世界 →」走一遍（找到游戏 → 选世界 → 读取），回来就能选了。</div>
+
+    <div id="s0-savesec">
+      <!-- 存档收在一个下拉里：一百多份平铺出来没法看，也找不到自己要的那份 -->
+      <div class="dd" id="s0-dd">
+        <button type="button" class="dd-btn" id="s0-ddbtn" aria-haspopup="listbox" aria-expanded="false">
+          <span class="dd-lab">存档</span>
+          <span class="dd-main">
+            <span class="dd-name" id="s0-picked">正在找存档…</span>
+            <span class="dd-meta" id="s0-pickmeta">—</span>
+          </span>
+          <span class="dd-arrow" aria-hidden="true"></span>
+        </button>
+        <div class="dd-panel hidden" id="s0-ddpanel">
+          <div class="dd-filter hidden" id="s0-filterwrap">
+            <input type="text" id="s0-filter" spellcheck="false" placeholder="按名字 / 玩家 / 年份过滤">
+          </div>
+          <div class="dd-list" id="s0-saves" role="listbox">
+            <div class="note">正在列存档…</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="note" id="s0-count" style="margin-top:10px"></div>
+      <div class="note" id="s0-info" style="margin-top:14px"></div>
+    </div>
+
+    <div id="s0-bar-wrap" class="hidden" style="margin-top:16px">
+      <div class="bar"><i id="s0-bar"></i></div>
+      <div class="plog"><span id="s0-phase">准备</span></div>
+      <ul class="donelist" id="s0-steps"></ul>
+    </div>
+
+    <div class="note" id="s0-note"></div>
+
+    <div class="acts">
+      <button id="s0-refresh" class="ghost">刷新存档列表</button>
+      <button id="s0-worlds" class="ghost">去我的资料库</button>
+      <button id="s0-parse" disabled>解析这份存档</button>
+      <button id="s0-go" class="primary" disabled>开始启动</button>
+    </div>
+  </section>
+
+  <!-- ══════════ 第 1 步：找到游戏 ══════════ -->
+  <section class="card hidden" id="s1">
+    <h2>找到你的游戏</h2>
+    <p class="hint">我会去看游戏目录和启动器留下的 mod 清单，不碰存档、不改游戏文件。</p>
+
+    <div class="art">
+      <svg viewBox="0 0 420 132" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="游戏目录与已启用的 mod">
+        <defs>
+          <linearGradient id="g1" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#818cf8"/><stop offset="1" stop-color="#6366f1"/>
+          </linearGradient>
+        </defs>
+        <path d="M28 42a8 8 0 0 1 8-8h40l11 13h57a8 8 0 0 1 8 8v53a8 8 0 0 1-8 8H36a8 8 0 0 1-8-8z"
+              fill="url(#g1)" opacity=".14"/>
+        <path d="M28 42a8 8 0 0 1 8-8h40l11 13h57a8 8 0 0 1 8 8v53a8 8 0 0 1-8 8H36a8 8 0 0 1-8-8z"
+              fill="none" stroke="#6366f1" stroke-width="2.5" stroke-linejoin="round"/>
+        <path d="M28 60h124" stroke="#6366f1" stroke-width="1.6" opacity=".35"/>
+        <rect x="196" y="34" width="196" height="26" rx="7" fill="#fff" stroke="#e2e8f0" stroke-width="2"/>
+        <path d="M210 47l5 5 9-10" fill="none" stroke="#22c55e" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+        <rect x="236" y="40" width="86" height="7" rx="3.5" fill="#c7d2fe"/>
+        <rect x="330" y="40" width="34" height="7" rx="3.5" fill="#e8ebf1"/>
+        <rect x="196" y="64" width="196" height="26" rx="7" fill="#fff" stroke="#e2e8f0" stroke-width="2" opacity=".6"/>
+        <rect x="210" y="73" width="10" height="9" rx="2.5" fill="none" stroke="#cbd5e1" stroke-width="2"/>
+        <rect x="236" y="70" width="66" height="7" rx="3.5" fill="#eef0f4"/>
+        <rect x="330" y="70" width="34" height="7" rx="3.5" fill="#f1f5f9"/>
+        <rect x="196" y="94" width="196" height="26" rx="7" fill="#fff" stroke="#e2e8f0" stroke-width="2" opacity=".35"/>
+        <rect x="210" y="103" width="10" height="9" rx="2.5" fill="none" stroke="#d7dce5" stroke-width="2"/>
+        <rect x="236" y="100" width="52" height="7" rx="3.5" fill="#f1f5f9"/>
+      </svg>
+    </div>
+
+    <div id="s1-rows">
+      <div class="row"><span class="k">游戏</span><span class="v" id="s1-game">正在找…</span></div>
+      <div class="row"><span class="k">版本</span><span class="v" id="s1-ver">—</span></div>
+      <div class="row"><span class="k">启用的 mod</span><span class="v" id="s1-mods">—</span></div>
+    </div>
+
+    <div class="note" id="s1-note">没找到游戏？点下面的「手动指定目录」，选到 <span class="mono">Hearts of Iron IV</span> 那一层（里面有 <span class="mono">hoi4.exe</span>）。</div>
+
+    <div class="manrow hidden" id="s1-manrow">
+      <input type="text" id="s1-maninput" spellcheck="false"
+             placeholder="粘贴游戏目录，例如 D:\Games\Hearts of Iron IV">
+      <button class="primary" id="s1-manok">用这个目录</button>
+      <button class="ghost" id="s1-mancancel">取消</button>
+    </div>
+
+    <div class="acts">
+      <button class="ghost" id="s1-back">← 上一步</button>
+      <button class="ghost" id="s1-rescan">重新查找</button>
+      <button class="ghost" id="s1-manual">手动指定目录</button>
+      <button class="primary" id="s1-next">下一步 →</button>
+    </div>
+  </section>
+
+  <!-- ══════════ 第 2 步：选世界 ══════════ -->
+  <section class="card hidden" id="s2">
+    <h2>要读哪个世界</h2>
+    <p class="hint">世界 = 游戏版本 + 一组 mod。启用 mod 的那份会和游戏里完全一致；原版那份留着做对照。
+      读完会回到开始页，接着选这局的存档。</p>
+
+    <div class="art">
+      <svg viewBox="0 0 420 122" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="两个世界卡片">
+        <rect x="26" y="14" width="172" height="94" rx="11" fill="#fff" stroke="#e2e8f0" stroke-width="2"/>
+        <path d="M26 44h172" stroke="#eef0f4" stroke-width="2"/>
+        <circle cx="44" cy="29" r="5" fill="#e2e8f0"/>
+        <rect x="56" y="26" width="52" height="7" rx="3.5" fill="#e2e8f0"/>
+        <path d="M48 76c14-10 26 6 40-4s26 4 38-6" fill="none" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round"/>
+        <path d="M52 92c16-8 24 4 38-2s24 2 36-4" fill="none" stroke="#e2e8f0" stroke-width="2" stroke-linecap="round"/>
+
+        <rect x="222" y="14" width="172" height="94" rx="11" fill="#fff" stroke="#6366f1" stroke-width="2.4"/>
+        <path d="M222 44h172" stroke="#eef0f4" stroke-width="2"/>
+        <circle cx="240" cy="29" r="5" fill="#c7d2fe"/>
+        <rect x="252" y="26" width="66" height="7" rx="3.5" fill="#c7d2fe"/>
+        <rect x="352" y="24" width="30" height="12" rx="6" fill="#22c55e" opacity=".16"/>
+        <path d="M358 30h16" stroke="#22c55e" stroke-width="2" stroke-linecap="round"/>
+        <path d="M244 78c12-12 24 8 36-4s26 6 38-8" fill="none" stroke="#818cf8" stroke-width="2.2" stroke-linecap="round"/>
+        <path d="M248 94c14-6 22 4 34-2s22 2 34-6" fill="none" stroke="#c7d2fe" stroke-width="2" stroke-linecap="round"/>
+        <circle cx="280" cy="74" r="3" fill="#6366f1"/>
+        <circle cx="318" cy="70" r="3" fill="#6366f1"/>
+        <circle cx="352" cy="64" r="3" fill="#6366f1"/>
+      </svg>
+    </div>
+
+    <div class="pick" id="s2-list"></div>
+    <div class="note hidden" id="s2-note"></div>
+
+    <!-- 想读启动器里没启用的 mod（比如给 TFR 单独建一份数据），在这里勾 -->
+    <div id="s2-pickwrap" class="hidden">
+      <p class="hint">想读的几个不在上面？直接勾——<b>不用先去启动器里启用它们</b>。</p>
+      <div class="pick" id="s2-mods"></div>
+      <div class="note" id="s2-picknote"></div>
+      <div class="acts">
+        <button class="primary" id="s2-pickbuild">按勾选的 mod 读取 →</button>
+      </div>
+    </div>
+
+    <div class="acts">
+      <button class="ghost" id="s2-back">← 上一步</button>
+      <button class="primary" id="s2-build">开始读取 →</button>
+    </div>
+  </section>
+
+  <!-- ══════════ 第 3 步：读取中 ══════════ -->
+  <section class="card hidden" id="s3">
+    <h2>正在读取</h2>
+    <p class="hint">第一次读要扫一遍地图，大概二十到四十秒。这期间你可以照常玩，不影响游戏。</p>
+
+    <div class="art">
+      <svg viewBox="0 0 420 104" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="扫描地图">
+        <rect x="40" y="16" width="340" height="72" rx="9" fill="#f6f8fb" stroke="#e2e8f0" stroke-width="2"/>
+        <g opacity=".45">
+          <path d="M60 30h300M60 46h300M60 62h300M60 78h300" stroke="#e8ebf1" stroke-width="1.4"/>
+          <path d="M100 16v72M160 16v72M220 16v72M280 16v72M340 16v72" stroke="#e8ebf1" stroke-width="1.4"/>
+        </g>
+        <path d="M84 66c22-16 40 10 62-4s38 8 58-6 34 6 52-10" fill="none" stroke="#818cf8" stroke-width="2.6" stroke-linecap="round"/>
+        <rect x="40" y="52" width="340" height="3" fill="#6366f1" opacity=".8"/>
+        <rect x="40" y="52" width="340" height="3" fill="#6366f1" opacity=".22" transform="translate(0,-14)"/>
+        <circle cx="286" cy="52" r="15" fill="#fff" stroke="#6366f1" stroke-width="2.4"/>
+        <path d="M297 63l10 10" stroke="#6366f1" stroke-width="3" stroke-linecap="round"/>
+      </svg>
+    </div>
+
+    <div class="bar"><i id="s3-fill"></i></div>
+    <div class="plog"><span id="s3-phase">准备中…</span><span id="s3-pct">0%</span></div>
+
+    <div class="note" id="s3-log">读地图是这次最慢的一步，扫完就快了。</div>
+
+    <div class="acts">
+      <button class="ghost" id="s3-back" disabled>先不读了</button>
+    </div>
+  </section>
+
+  <!-- ══════════ 第 4 步：完成 ══════════ -->
+  <section class="card hidden" id="s4">
+    <h2>读好了</h2>
+    <p class="hint">以后她说的省名、州名、国名都来自这份资料。换 mod 了回来重新读一遍就行。</p>
+
+    <div class="art">
+      <svg viewBox="0 0 420 122" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="资料库">
+        <rect x="46" y="20" width="328" height="86" rx="11" fill="#fff" stroke="#e2e8f0" stroke-width="2"/>
+        <rect x="62" y="36" width="92" height="54" rx="7" fill="#eef2ff" stroke="#c7d2fe" stroke-width="2"/>
+        <path d="M74 62h68M74 72h44" stroke="#a5b4fc" stroke-width="2.2" stroke-linecap="round"/>
+        <circle cx="80" cy="49" r="4" fill="#818cf8"/>
+        <rect x="166" y="36" width="92" height="54" rx="7" fill="#ecfdf5" stroke="#86efac" stroke-width="2"/>
+        <path d="M178 62h68M178 72h52" stroke="#6ee7b7" stroke-width="2.2" stroke-linecap="round"/>
+        <circle cx="184" cy="49" r="4" fill="#34d399"/>
+        <rect x="270" y="36" width="92" height="54" rx="7" fill="#f8fafc" stroke="#e2e8f0" stroke-width="2" opacity=".8"/>
+        <path d="M282 62h68M282 72h36" stroke="#e2e8f0" stroke-width="2.2" stroke-linecap="round"/>
+        <circle cx="288" cy="49" r="4" fill="#e2e8f0"/>
+      </svg>
+    </div>
+
+    <div id="s4-rows">
+      <div class="row"><span class="k">世界</span><span class="v" id="s4-name">—</span></div>
+      <div class="row"><span class="k">规模</span><span class="v" id="s4-size">—</span></div>
+      <div class="row"><span class="k">耗时</span><span class="v" id="s4-time">—</span></div>
+    </div>
+    <div class="note warn hidden" id="s4-warn"></div>
+
+    <div class="acts">
+      <button class="ghost" id="s4-manage">资料库管理</button>
+      <button class="primary" id="s4-done">就这世界，去选存档 →</button>
+    </div>
+  </section>
+
+  <!-- ══════════ 管理页 ══════════ -->
+  <section class="card hidden" id="s5">
+    <h2>我的资料库</h2>
+    <p class="hint">她同一时间只用一份。切过去之后，下一次问她就按新世界的地名回答。</p>
+    <div id="s5-list"></div>
+    <div class="note" id="s5-note"></div>
+    <div class="acts">
+      <button class="ghost" id="s5-resave">换一份存档</button>
+      <button class="ghost" id="s5-add">再读一个世界</button>
+      <button class="primary" id="s5-back">回到引导</button>
+    </div>
+  </section>
+
+  <!-- ══════════ 游戏视图：接管师表（0.15.2） ══════════ -->
+  <section class="card hidden" id="s6">
+    <h2>游戏 · 接管师表</h2>
+    <p class="hint">接管账本里的师和她们现在的位置。画线/包围的口令走猫娘，
+      这里看状态、也能一键编排。</p>
+
+    <div class="row"><span class="k">状态</span><span class="v" id="s6-info">读取中…</span></div>
+    <div class="note hidden" id="s6-err"></div>
+
+    <div class="acts">
+      <button class="ghost" id="s6-refresh">刷新</button>
+      <input type="text" id="s6-target" placeholder="目标国名，比如「波兰」"
+             style="flex:1;min-width:160px">
+      <button class="primary" id="s6-draw">画前线（自动编排）</button>
+      <button class="ghost" id="s6-back">← 资料库向导</button>
+    </div>
+
+    <div id="s6-table" style="margin-top:12px;max-height:420px;overflow:auto"></div>
+  </section>
+
+  <div class="foot">资料库只存游戏自己的公开数据（地图、州、国名），不碰存档，也不改游戏文件。</div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="app.js?v=3"></script>
+</body>
+</html>

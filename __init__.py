@@ -48,8 +48,13 @@ import os
 import re
 import threading
 import time
+from pathlib import Path
 
 _trace("1 标准库 OK")
+
+# 画线编排的后台任务槽（0.15.5）：编排要读全服前线，几十秒起步，
+# 必须后台线程跑 + 面板轮询——放 entry 调用里会撞宿主 30 秒看门狗。
+_DEPLOY_JOB = {"running": False, "progress": "", "result": None, "error": ""}
 
 from plugin.sdk.plugin import (
     NekoPluginBase,
@@ -228,6 +233,18 @@ class HoI4AdvisorPlugin(NekoPluginBase):
     async def on_startup(self, **_):
         """起后台 watcher + 预热桥接。注意：钩子里绝不能 return Ok(...)。"""
         _trace("4 startup 钩子进入")
+        try:
+            # 0.15.6 初始化（用户要求：插件内容尽量一次性，重启即重载）：
+            # ① 玩家国确认是**会话级**的——重启即清，按存档锚点重新落位
+            #    （0.14.7 的脏确认自愈 + 这里的一次性重载双保险）；
+            # ② 接管账本过一遍换局检查（旧格式清零 / 换局戳清账）。
+            live = self._live()
+            live.invalidate_confirmed()
+            self._commander().state()
+            logs.write(config.data_dir(),
+                       "初始化：确认缓存已清（会话级重载），接管账本已校验")
+        except Exception as exc:  # noqa: BLE001 初始化失败不拦启动
+            logs.write(config.data_dir(), f"初始化失败（不拦启动）：{exc}")
         try:
             self._ensure_watcher()
         except Exception as exc:  # noqa: BLE001 记录原因，别静默吞掉
@@ -554,7 +571,8 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             "请用你自己的口吻简短说出三件事：你现在看到什么、你打算怎么办、为什么。"
             "只依据清单里列出的事实说话，不许编数字、不许补背景、不许替玩家下命令。"
             "如果你觉得该动手，就把你想要的**守线**说清楚（哪些省由你点名），"
-            "然后问一句要不要现在就动——玩家点头之后你会用 hoi4_take_command 的 hold 去摆，"
+            "然后问一句要不要现在就动——玩家点头之后你会用 hoi4_take_command 的 "
+            "drawfront 引擎画线去摆（引擎自己分配部队），"
             "不要提「一个个把师搬过去」这种法子。"
             "清单里写的是事实，怎么打由你自己判断——不要说「值得打」「建议」这类结论。"
             # 0.9.21：模型在这个通道里忘了自己只能说话，会吐整段工具调用标记
@@ -727,6 +745,22 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                                              army_at=args.get("army_at", ""))
             elif kind == "near":
                 coro = self.hoi4_units_near(where=args.get("where", ""))
+            elif kind == "front":
+                # 0.14.2：「画前线」改走引擎原生画线（drawfront）——不再用
+                # 移动令自己摆人。游戏里还没有命令组（集团军）时 edraw 会
+                # 如实说缺什么，正好把「要编集团军」这个缺口暴露给用户。
+                coro = self.hoi4_take_command(action="edraw")
+            elif kind == "attack":
+                coro = self.hoi4_take_command(action="attack")
+            elif kind == "encircle":
+                # 0.15.0：「包围 X」改接引擎原生编排——drawfront 带 target
+                # 自动识别我方与 X 的全部前线、各集团军按师位置就近分配
+                # （旧 encircle 的 front_push 模拟路线已列 0.16 删除清单）。
+                # target 没说全时，上一句反问后用户补的国名在 `country` 里。
+                coro = self.hoi4_take_command(
+                    action="edraw",
+                    target=str(args.get("target") or "").strip()
+                    or (country or "").strip())
             elif kind == "look":
                 coro = self.hoi4_look(area=args.get("area", ""))
             elif kind == "take":
@@ -747,16 +781,21 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             res = {"ok": True, "display": str(res)}
         meta = res.get("meta") or {}
         ok = bool(res.get("ok", True))
-        say = _speakable(res.get("display") or res.get("message") or "")
+        # 工具可以自己给一句"能念的"（`say`）：长报告的第一行往往不是结论，
+        # 比如进攻那道令第一行是"压上去了：5 个省一起（…）"，
+        # 真正要紧的"没宣战不会真开进去"在第二行，念出来就把它丢了。
+        say = _speakable(res.get("say") or res.get("display")
+                         or res.get("message") or "")
         if not say:
             say = "办好了。" if ok else "没办成，具体原因看日志。"
-        if meta.get("need_country"):
-            # 不是失败，是缺一句"你玩的是哪国"——挂起来，下一句回答就接着办
+        if meta.get("need_country") or meta.get("need_target"):
+            # 不是失败，是缺一句话——挂起来，下一句回答就接着办
+            # （need_country=玩哪国；need_target=包围哪个国家）
             self._pending_order = {
                 "kind": kind, "args": dict(args), "at": time.time(),
                 "guess": str(meta.get("country") or ""),
             }
-            logs.write(config.data_dir(), f"语音调令挂起（等用户说国名）：{text}")
+            logs.write(config.data_dir(), f"语音调令挂起（等用户补话）：{text}")
             return {"ok": False, "ask": True, "say": say}
         logs.write(config.data_dir(), f"语音调令：{text} → {kind} ok={ok}")
         return {"ok": ok, "say": say}
@@ -1017,9 +1056,6 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 "hint": "原样转发。",
             }
 
-        # 缓存比存档旧（比如刚存了档还没解析完）时提示一句
-        age = cache_mod.age_seconds(snap)
-        meta = snap.get("meta") or {}
         if st.get("state") == "error":
             # 0.9.8：新档读不成（二进制存档 / 写了一半）时别静悄悄端出上一份。
             snap.setdefault(
@@ -1029,8 +1065,9 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             )
         elif st.get("state") == "parsing":
             snap.setdefault("_notice", "他刚存了新档，我正在读，下面这份还是上一次的。")
-        elif age > 3600 and age > 0:
-            snap.setdefault("_notice", render.stale_note(age / 60))
+        # 0.12.11：删掉"缓存超过 1 小时 → 这份存档是 X 小时前存的"那一条。
+        # 它量的其实是**解析时间**，不是存档时间，话是错的；而且接昨天的档时
+        # 必然触发，等于每次开口都先自我怀疑一遍。数字旧不旧看存档日期就够。
         return snap, None
 
     def _binary_blocker_payload(self, blocker: dict) -> dict:
@@ -1099,9 +1136,15 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 "别直接当成现在的局面。"
             )
 
+        # 0.12.10：判定只认硬证据 —— 游戏自己日志里这局的开局日期。
+        # 读档开局那一下它必然等于存档日期，所以"接着打昨天的档"不会再被判成两局。
+        try:
+            live_start = config.live_start_date([Path(path).parent]) if path else ""
+        except Exception:  # noqa: BLE001 日志读不到就当没有，不影响出结果
+            live_start = ""
         try:
             game = save_meta.game_process_cached()
-            judge = save_meta.judge_live(head, game=game)
+            judge = save_meta.judge_live(head, game=game, live_start=live_start)
         except Exception:  # noqa: BLE001
             game = {}
             judge = meta.get("save_match") or {"match": "unknown"}
@@ -1146,17 +1189,23 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 "display 是排好版的局势简报，请原样发给用户，不要改数字、不要漏行。"
                 "必须让用户知道这是哪一天的存档。"
                 "开头带「※」的提示必须放在回复最前面原样保留，一个字都别删。"
-                "如果提示里说『这局还没存过盘』『不是同一局』『版本不同』，"
-                "下面这些数字就是旧档的，**禁止**用它回答『现在』『当前』的战况；"
+                "如果提示里写着『跟这份档不是同一局』或『版本不同』，"
+                "下面这些数字就属于另一份档，**禁止**用它回答『现在』『当前』的战况；"
                 "这时要告诉用户先在游戏里存一次档，或者改用 hoi4_frontline / "
                 "hoi4_units_near 看实时。"
+                "如果写着「游戏这次读的就是这份档」，这些数字就是这局的数据，"
+                "照它说，别自己加怀疑的话。"
             ),
             "meta": {
                 "save_date": meta.get("date_text") or meta.get("save_date"),
                 "player": meta.get("player"),
                 "parse_seconds": meta.get("parse_seconds"),
-                "age_seconds": int(cache_mod.age_seconds(snap)),
-                "save_age_days": (meta.get("save_head") or {}).get("age_days", -1),
+                # 0.12.11：**不再把存档文件的年龄交给她。**
+                # 这里原来有 age_seconds（解析至今）和 save_age_days（文件 mtime 至今）。
+                # 模型一看到这两个数就会自己换算成"这份存档是 13 小时前存的"，
+                # 然后补一句"可能不是你现在这局"——用户接着打昨天的档本来就是这样。
+                # 选哪份档是 `config.find_best_save` 的事，判定是 judge_live 的事，
+                # 都不需要她知道文件多久没动。
                 "save_version": (meta.get("save_head") or {}).get("version_num", ""),
                 "save_match": (snap.get("_live_judge") or meta.get("save_match") or {}).get("match", "unknown"),
                 "is_current": bool((snap.get("_live_judge") or meta.get("save_match") or {}).get("is_current")),
@@ -1173,9 +1222,11 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         description=(
             "查《钢铁雄心4》存档里的局势。用户问「我这局怎么样」「现在什么情况」"
             "「我该干什么」「部队在哪」「工厂够不够」「有没有漏看什么」时调用。"
-            "返回的是存档快照（不是实时），会标出存档日期、玩家国、版本和距今多久。"
+            "返回的是存档快照（不是实时），会标出存档日期、玩家国、版本。"
+            "**只报存档日期，不要说文件多旧**——只要日期对得上，它就是这局的数据。"
             "开头「※」横幅会说明这份档是不是当前这局："
-            "如果写着『这局还没存过盘』『不是同一局』『版本不同』，"
+            "写着「游戏这次读的就是这份档」时，数字就是这局的数据，别怀疑；"
+            "写着『跟这份档不是同一局』『版本不同』时，"
             "就绝不能把这些数字当成当前战况来回答；"
             "要看实时部队用 hoi4_units_near / hoi4_frontline。"
             "detail=army 只看部队分布，detail=economy 只看经济，默认 auto 给综合简报。"
@@ -1790,9 +1841,8 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         who = meta.get("player_name") or meta.get("player") or "上一局"
         if not judge.get("is_current"):
             return (
-                f"※ 兵力架构：这局还没存过盘（手上只有 {date_text} 的 {who} 存档），"
-                "现在读不到集团军群 / 集团军 / 师的隶属和位置。"
-                "想让她讲编制，先在游戏里存一次档。"
+                f"※ 兵力架构：手上那份是 {date_text} 的 {who} 存档，不是这局读的那份，"
+                "所以集团军群 / 集团军 / 师的隶属和位置不报。"
             )
         try:
             return oob_mod.render(data, label_fn=self._place_label,
@@ -1927,34 +1977,59 @@ class HoI4AdvisorPlugin(NekoPluginBase):
     @llm_tool(
         name="hoi4_take_command",
         description=(
-            "**接管一个集团军并指挥它**（你真的在指挥游戏里的部队）。"
-            "action=claim 接管（要 army，比如「第9集团军」）；"
+            "**接管部队并指挥它**（你真的在指挥游戏里的部队）。"
+            "**接管表**＝一份可编辑的师名单，**只有表里的师会被调动**："
+            "roster 看表里有哪些师、驻在哪；"
+            "add 往表里加（units 填师番号/兵种/地名，**也可以填集团军名或"
+            "集团军群名**——「加入第1集团军群」＝把整群师并进来）；"
+            "remove 把师移出表（units 填番号/兵种/uid）。"
+            "action=claim 接管（army 填集团军或**集团军群**名）；"
             "status 看现在接管的是谁、多少师、在哪；"
-            "brief 看一份**事实清单**（接邻的省、敌情、可调多少师、你上几道令的结果）；"
-            "hold **把整支部队铺到一条线上守**（line 说省名/省号，逗号隔开；"
-            "哪些省你定，怎么摆由代码按引擎规则执行）；"
+            "brief 看一份**事实清单**（接邻的省、敌情、可调多少师）；"
+            "advance 只推**一格**（line/target 说那个省，微操基本动作）；"
             "release 交回指挥权。"
-            "**要守线、要摆开、要挡住敌人，一律用 hold 一次说完，不要用 "
-            "hoi4_move_units 一个一个搬师**——那是手操单个师用的，搬十几个师既慢又摆不成一条线。"
-            "用户说「我把第X集团军指挥权给你」「你来指挥他」「在这条线守好」「停，还给我」时调用。"
+            "**efronts 引擎前线清单**：引擎算好的可画前线（66:序号，每条多少段）"
+            "和命令组（53:序号，对应游戏里的集团军）。**画线前先调它看清单**。"
+            "**drawfront 引擎画线——画前线的唯一方式**：把前线 66:fi 的第 idx 段"
+            "挂到命令组 53:gi 上，**引擎自己把部队分配上去**（这就是玩家在地图上"
+            "画前线的同一条命令管线）。gi/fi 填 0 表示自动挑第一个可用的。"
+            "**target 填目标国名（如「波兰」）→ 进入自动编排：自动识别我方与"
+            "该国的全部前线，各集团军按师位置就近分配**——用户说「向波兰画前线」"
+            "时用它。"
+            "用户说「画前线」「铺前线」「摆开」→ 一律用 drawfront，"
+            "**不要**用 hoi4_frontline（那个只读，只报交火），"
+            "**也不要**再用移动令一个省一个省摆——那条模拟路线已下架。"
+            "游戏里还没有命令组（集团军）时它会如实说缺什么，照着念给用户。"
+            "用户说「我把第X集团军指挥权给你」「你来指挥他」「停，还给我」时调用。"
         ),
         parameters={
             "type": "object",
             "properties": {
                 "action": {"type": "string",
-                           "description": "claim / status / assess / hold / attack / release"},
+                           "description": "roster 看接管表 / add 加师 / remove 移出 / "
+                                          "claim 接管 / status 现状 / brief 事实清单 / "
+                                          "efronts 引擎前线清单 / "
+                                          "drawfront 引擎画线（gi/fi/idx 可留 0 自动挑）/ "
+                                          "advance 推一格 / release 交回"},
                 "army": {"type": "string",
                          "description": "接管哪个集团军（第9集团军 / 9军 / 第九集团军）"},
-                "line": {"type": "string",
-                         "description": "要守的线：地名或省号，好几个用逗号隔开"},
+                "target": {"type": "string",
+                           "description": "advance 推的那一格：省号或地名"},
                 "country": {"type": "string", "description": "玩哪国，平时留空"},
+                "gi": {"type": "integer",
+                       "description": "drawfront 用：命令组序号（efronts 里的 53:x；留 0 自动挑）"},
+                "fi": {"type": "integer",
+                       "description": "drawfront 用：前线序号（efronts 里的 66:x；留 0 自动挑）"},
+                "idx": {"type": "integer",
+                        "description": "drawfront 用：画第几段（-1 = 自动挑第一条合法段）"},
             },
             "required": ["action"],
         },
     )
     async def hoi4_take_command(self, *, action: str = "status", army: str = "",
                                 line: str = "", country: str = "",
-                                target: str = "", units: str = ""):
+                                target: str = "", units: str = "",
+                                gi: int = 0, fi: int = 0, idx: int = -1):
         """接管/观察/守线/推进/交回。"""
         from . import command as command_mod
 
@@ -1962,6 +2037,15 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         target = _s(target)
         units = _s(units)
         act = action.strip().lower()
+        # 0.13.5：encircle 的目标国常被模型塞进 country（玩哪国）参数——
+        # 必须在认人**之前**纠正，否则这次调用会拿别国的部队表对账
+        # （真机踩到：接管名单 22 个德国师"全体对不上"，之后说什么都不听）。
+        if act in ("encircle", "包围", "合围", "围住", "围起来"):
+            if not target.strip() and country.strip():
+                target, country = country, ""
+            elif (target.strip() and country.strip()
+                  and country.strip() == target.strip()):
+                country = ""
         player, err = await self._player_only(country, guard=False)
         if err is not None:
             return err
@@ -1972,6 +2056,80 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         addr = player["addr"]
 
         try:
+            if act in ("roster", "接管表", "名单", "清单"):
+                r = await asyncio.wait_for(
+                    asyncio.to_thread(cmd.roster), timeout=15.0)
+                ids = r.get("ids") or []
+                if not ids:
+                    return {"ok": True,
+                            "display": "接管表现在是空的。说「把第3装甲师加进来」"
+                                       "或者说地名/兵种，我往表里加。",
+                            "hint": "原样转发。"}
+                obs = await asyncio.wait_for(
+                    asyncio.to_thread(cmd.observe, addr), timeout=20.0)
+                by: dict[int, int] = {}
+                for u in obs["units"]:
+                    by[int(u["prov"])] = by.get(int(u["prov"]), 0) + 1
+                label = self._place_namer()
+                spots = "、".join(f"{label(p)} {n} 师"
+                                  for p, n in sorted(by.items(),
+                                                     key=lambda kv: -kv[1])[:6])
+                return {"ok": True,
+                        "display": f"接管表里 {len(ids)} 个师，现在驻在 {spots}。",
+                        "hint": "原样转发。",
+                        "meta": {"units": len(ids)}}
+
+            if act in ("add", "加入", "添加", "收编"):
+                spec = (units or army or line or "").strip()
+                if not spec:
+                    return {"ok": False,
+                            "display": "加哪几个师？说番号、兵种或地名"
+                                       "（比如「第3装甲师」「柏林的师」「装甲」）。",
+                            "hint": "让用户点名。"}
+                try:
+                    # 先说集团军名（第1集团军）→ 整支名册并进来；否则按师名解析
+                    if cmd.find_army(spec) is not None:
+                        r = await asyncio.wait_for(
+                            asyncio.to_thread(cmd.roster_add_army, spec, addr),
+                            timeout=60.0)
+                        msg = (f"把{spec}并进接管表：新增 {r['added']} 个师，"
+                               f"现在表里 {r['total']} 个师。")
+                        return {"ok": True, "say": msg, "display": msg,
+                                "hint": "原样转发。",
+                                "meta": {"added": r["added"], "total": r["total"]}}
+                    r = await asyncio.wait_for(
+                        asyncio.to_thread(cmd.roster_add, addr, spec),
+                        timeout=60.0)
+                except command_mod.CommandError as exc:
+                    return self._agent_error(exc)
+                label = self._place_namer()
+                names = []
+                for u in (r.get("units") or [])[:6]:
+                    try:
+                        names.append(label(int(u["prov"])))
+                    except Exception:  # noqa: BLE001
+                        names.append(f"省{u.get('prov')}")
+                msg = (f"加进接管表 {r['added']} 个师"
+                       + (f"（{'、'.join(names)}）" if names else "")
+                       + f"，现在表里 {r['total']} 个师。")
+                return {"ok": True, "say": msg, "display": msg,
+                        "hint": "原样转发。",
+                        "meta": {"added": r["added"], "total": r["total"]}}
+
+            if act in ("remove", "移出", "去掉", "交回几个"):
+                spec = (units or army or line or "").strip()
+                try:
+                    r = await asyncio.wait_for(
+                        asyncio.to_thread(cmd.roster_remove, spec),
+                        timeout=30.0)
+                except command_mod.CommandError as exc:
+                    return self._agent_error(exc)
+                msg = (f"从接管表移出 {r['removed']} 个师，"
+                       f"现在还管 {r['total']} 个。")
+                return {"ok": True, "say": msg, "display": msg,
+                        "hint": "原样转发。",
+                        "meta": {"removed": r["removed"], "total": r["total"]}}
+
             if act in ("claim", "接管", "take", "给你"):
                 if not army.strip():
                     table = cmd.armies()
@@ -2055,6 +2213,25 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 if b["rear"]:
                     lines.append("后方不接敌：" + "、".join(
                         f"{label(p)}×{n}" for p, n in b["rear"].items()))
+                # 上几道令现在怎么样了：只报"到了 / 在路上 / 被调走 / 找不到"，
+                # 不打分。用户问「进攻到底有没有生效」看的就是这一行——以前
+                # 这个数据算出来了却没印出来，只能说「已下令」。
+                for rec in list(b.get("aftermath") or [])[-3:]:
+                    when = time.strftime("%H:%M", time.localtime(rec.get("at") or 0))
+                    parts = []
+                    if rec.get("arrived"):
+                        parts.append(f"{rec['arrived']} 个到了")
+                    if rec.get("moving"):
+                        parts.append(f"{rec['moving']} 个还在路上")
+                    if rec.get("stayed"):
+                        parts.append(f"{rec['stayed']} 个一步没动（令没被接走）")
+                    if rec.get("elsewhere"):
+                        parts.append(f"{rec['elsewhere']} 个被调去别处")
+                    if rec.get("gone"):
+                        parts.append(f"{rec['gone']} 个找不到了")
+                    lines.append(f"上次（{when}）你让 {rec['n']} 个师去 "
+                                 f"{label(int(rec['dst']))}："
+                                 + ("、".join(parts) if parts else "没有结果"))
                 lines.append("我能做的事：调师去某个省 / 按你点名的省守线 / 原地不动。")
                 return {"ok": True, "display": "\n".join(lines),
                         "hint": "原样转发或自己判断。**这是事实清单，里面没有建议、"
@@ -2221,15 +2398,566 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                                  "front": res.get("front") or [],
                                  "bad": res.get("bad") or []}}
 
-            if act in ("attack", "推", "进攻", "auto", "开始进攻", "自动",
-                       "持续进攻"):
-                # 0.9.18（M4'）：这个"让她自己持续推进"的开关关掉了。
-                # 用户要的是她自己学打仗，所以往哪推必须她说出来。
-                return {"ok": False,
-                        "display": "这个自动进攻的开关我关掉了——现在往哪推、派谁，"
-                                   "得你自己定。先把战况调出来看，再点名目标省。",
-                        "hint": "不要自己替玩家做决定。改用 brief 看事实，"
-                                "然后由你（或玩家）指定目标省再动兵。"}
+            if act in ("efronts", "engine_fronts", "enginefronts", "引擎前线",
+                       "引擎前线清单", "前线清单"):
+                # 0.14.2：引擎原生画线的两份清单。前线（66:x）是引擎每天/每整点
+                # 重算好的可画位置，段就是其中一段边境；命令组（53:x）对应游戏
+                # 里的集团军——drawfront 要挂在这两组序号上。
+                from . import frontdraw as _fd
+
+                def _efronts():
+                    ed = _fd.EngineDraw(live)
+                    return {"groups": ed.groups(), "fronts": ed.fronts()}
+                try:
+                    r = await asyncio.wait_for(asyncio.to_thread(_efronts),
+                                               timeout=25.0)
+                except _fd.DrawError as exc:
+                    return {"ok": False, "display": exc.msg,
+                            "hint": exc.hint or "原样转发。"}
+                except Exception as exc:  # noqa: BLE001
+                    return self._agent_error(exc)
+                grps = r.get("groups") or []
+                rows = r.get("fronts") or []
+                if not rows and not grps:
+                    msg = ("引擎现在既没有命令组也没有可画前线。"
+                           "进地图后等引擎下一次整点重算，或先在游戏里选中部队。")
+                    return {"ok": True, "display": msg,
+                            "say": "引擎还没算出可画的线。",
+                            "hint": "原样转发。"}
+                frows = "；".join(f"66:{x['id']}（{x['sections']} 段）"
+                                  for x in rows[:8]) or "（无）"
+                grps_s = "、".join(f"53:{g}" for g in grps[:8]) or "（无）"
+                return {"ok": True,
+                        "display": f"命令组：{grps_s}\n可画前线：{frows}",
+                        "say": f"引擎现在有 {len(grps)} 个命令组、{len(rows)} 条可画前线。",
+                        "hint": "原样转发。drawfront 用这两组序号。",
+                        "meta": {"groups": grps, "fronts": rows}}
+
+            if act in ("edraw", "drawfront", "engine_draw", "引擎画线", "画线"):
+                # 0.14.2：引擎原生画线（p299 实弹序列）：把前线段挂到命令组，
+                # 引擎自己执行——跟玩家在地图上画是同一条命令管线。
+                # gi/fi 留 0 = 自动挑第一个可用的组/前线。
+                # target 填国名 = 编排层：自动识别我方与该国的全部前线，
+                # 各集团军按师位置就近分配（0.15 编排层 v1）。
+                from . import frontdraw as _fd
+
+                if (target or "").strip():
+                    def _edeploy():
+                        ed = _fd.EngineDraw(live)
+                        tgt = live.locate_named(target.strip())
+                        tgt_addr = (tgt.get("addr")
+                                    if isinstance(tgt, dict) else tgt) or 0
+                        if not tgt_addr:
+                            raise _fd.DrawError(
+                                "no_target",
+                                f"没在内存里认出「{target.strip()}」这个国家。",
+                                "确认国名，或先存个档让插件认出这局。")
+                        return ed.auto_deploy(target.strip(), tgt_addr, addr)
+                    try:
+                        r = await asyncio.wait_for(
+                            asyncio.to_thread(_edeploy), timeout=90.0)
+                    except _fd.DrawError as exc:
+                        return {"ok": False, "display": exc.msg,
+                                "hint": exc.hint or "原样转发。"}
+                    except Exception as exc:  # noqa: BLE001
+                        return self._agent_error(exc)
+                    rows = r.get("rows") or []
+                    det = "；".join(
+                        f"{x['name']}({x['divisions']}师)→66:{x['fi']}"
+                        for x in rows)
+                    unmatched = r.get("unmatched_armies") or []
+                    un = (f"（未分配：{'、'.join(unmatched)}）"
+                          if unmatched else "")
+                    return {"ok": True,
+                            "say": (f"编排完成：{r['drawn']} 条前线已画，"
+                                    "师已分配。"),
+                            "display": (f"自动编排完成（目标 {target.strip()}）："
+                                        f"{det}{un}。引擎正在分配部队。"),
+                            "hint": ("原样转发。每条前线一个集团军，"
+                                     "按师位置就近分配。"),
+                            "meta": r}
+
+                def _edraw():
+                    ed = _fd.EngineDraw(live)
+                    use_gi, use_fi, use_idx = int(gi), int(fi), int(idx)
+                    if use_gi <= 0 or use_fi <= 0:
+                        if use_gi <= 0:
+                            gs = ed.groups()
+                            if not gs:
+                                raise _fd.DrawError(
+                                    "no_group",
+                                    "游戏里还没有命令组（集团军）——引擎画线要挂"
+                                    "在集团军的命令组上。",
+                                    "让玩家在游戏里先选中部队建一个集团军，"
+                                    "或者等「自动编组」功能上线。")
+                            use_gi = gs[0]
+                        if use_fi <= 0:
+                            fr = ed.fronts()
+                            ok_rows = [x for x in fr
+                                       if int(x.get("first_ok", -1)) >= 0]
+                            if not ok_rows:
+                                raise _fd.DrawError(
+                                    "bad_section",
+                                    "引擎现在没有算好的可画前线段，等下一次整点重算。",
+                                    "过一会儿再试，或先跑 efronts 看清单。")
+                            use_fi = int(ok_rows[0]["id"])
+                            if use_idx < 0:
+                                use_idx = int(ok_rows[0]["first_ok"])
+                    return (ed.draw(use_gi, use_fi, use_idx,
+                                    country_addr=addr), use_gi, use_fi)
+                try:
+                    r, use_gi, use_fi = await asyncio.wait_for(
+                        asyncio.to_thread(_edraw), timeout=30.0)
+                except _fd.DrawError as exc:
+                    return {"ok": False, "display": exc.msg,
+                            "hint": exc.hint or "原样转发。"}
+                except Exception as exc:  # noqa: BLE001
+                    return self._agent_error(exc)
+                msg = (f"引擎画线完成：命令组 53:{use_gi} ← 前线 66:{use_fi}"
+                       f" 第 {r['section_idx']} 段（共 {r['section_count']} 段）。"
+                       "引擎马上自己执行并分配部队，让用户看地图上有没有出现新前线。")
+                return {"ok": True, "say": "线画好了，引擎正在摆部队。",
+                        "display": msg,
+                        "hint": "原样转发。这是引擎自己的命令，不要再下移动令。",
+                        "meta": r}
+
+            if act in ("front", "画前线", "铺前线", "拉前线", "划线",
+                       "draw_front", "drawline"):
+                # 「画前线」——用户嘴里最短的那句令之一。以前它落到模型手里，
+                # 模型要么去调 hoi4_frontline（那个**只读**，只报交火），要么
+                # 反问"要守哪些省"。现在直接算：接邻外国部队的我方省就是线，
+                # 然后把接管的部队铺上去。
+                re_note = ""
+                try:
+                    res = await asyncio.wait_for(
+                        asyncio.to_thread(cmd.draw_front, addr, short, 0,
+                                          False, units),
+                        timeout=45.0)
+                except command_mod.CommandError as exc:
+                    if exc.code != "not_claimed":
+                        return self._agent_error(exc)
+                    # 游戏重开过：旧进程的接管地址作废是对的，但「上次接管
+                    # 哪支军队」这个名字跟着存档走——自动认领一次，让
+                    # 「画前线」一句到底，别反问（0.13.1 真机踩过：重开游戏
+                    # 后这句令被「现在没接管任何部队」挡回来）。
+                    re = await asyncio.to_thread(cmd.reclaim, addr)
+                    if re is None:
+                        return self._agent_error(exc)
+                    re_note = f"游戏重开过，我把上次接管的 {re['army']} 重新认领了。"
+                    try:
+                        res = await asyncio.wait_for(
+                            asyncio.to_thread(cmd.draw_front, addr, short, 0,
+                                              False, units),
+                            timeout=45.0)
+                    except Exception as exc2:  # noqa: BLE001
+                        return self._agent_error(exc2)
+                except Exception as exc:  # noqa: BLE001
+                    return self._agent_error(exc)
+                if not res.get("active"):
+                    return {"ok": False,
+                            "display": "现在没接管任何部队，画不了线。"
+                                       "先说清楚把哪个集团军交给我。",
+                            "hint": "先 claim 一个集团军。"}
+                label = self._place_namer()
+                provs = list(res.get("front_provs") or [])
+                names = []
+                for p in provs[:10]:
+                    try:
+                        names.append(label(p))
+                    except Exception:  # noqa: BLE001
+                        names.append(str(p))
+                head = (f"线画好了：{len(provs)} 个接邻外国部队的省"
+                        f"（{'、'.join(names)}"
+                        + ("…" if len(provs) > 10 else "") + "）。")
+                if re_note:
+                    head = re_note + "\n" + head
+                # 对面是谁，直说是谁——以前只能报「国家@0x…」
+                who: dict[str, int] = {}
+                for t in res.get("targets") or []:
+                    for nm, n in (t.get("who") or {}).items():
+                        who[nm] = who.get(nm, 0) + int(n)
+                if who:
+                    head += " 对面是：" + "、".join(
+                        f"{k} {v} 个师" for k, v in
+                        sorted(who.items(), key=lambda kv: -kv[1])[:4]) + "。"
+                body = res.get("note") or ""
+                # 念出来的那一句：只留"几个省、对面是谁"，别把八个地名念一遍
+                say = (f"游戏重开过，{re['army']} 重新认领了。" if re_note
+                       else "") + f"线画好了，{len(provs)} 个省。"
+                if who:
+                    say += "对面是" + "、".join(
+                        k for k, _v in sorted(who.items(),
+                                              key=lambda kv: -kv[1])[:2]) + "。"
+                return {"ok": True, "say": say,
+                        "display": head + ("\n" + body if body else ""),
+                        "hint": "原样转发。这是**真摆上去了**（下了移动令），"
+                                "不是一份清单。说结果就行，别补评价。",
+                        "meta": {"front": len(provs),
+                                 "moved": res.get("moved", 0),
+                                 "bad": res.get("bad") or []}}
+
+            if act in ("attack", "推", "进攻", "全线进攻", "全打", "auto",
+                       "开始进攻", "自动", "持续进攻"):
+                # 0.13.0：把「进攻」这个词接回真正的动作。
+                #
+                # 0.9.18 关掉它，是因为当时的实现是"哨兵自己决定打哪、一轮
+                # 一轮自己往前推"——那是代码替她做战术决定。现在不是那个：
+                # 目标是**用户一句话点出来的那条接触线**（挨着我的外国省），
+                # 什么时候打、什么时候停都由用户说，代码只负责把"挨着的那
+                # 几省一起压上去"这件事做完。
+                re_note = ""
+                try:
+                    res = await asyncio.wait_for(
+                        asyncio.to_thread(cmd.attack_wide, addr, short, 0,
+                                          False, units),
+                        timeout=60.0)
+                except command_mod.CommandError as exc:
+                    if exc.code != "not_claimed":
+                        return self._agent_error(exc)
+                    # 同「画前线」：换局自动认领，别让「进攻」被反问挡断。
+                    re = await asyncio.to_thread(cmd.reclaim, addr)
+                    if re is None:
+                        return self._agent_error(exc)
+                    re_note = f"游戏重开过，我把上次接管的 {re['army']} 重新认领了。"
+                    try:
+                        res = await asyncio.wait_for(
+                            asyncio.to_thread(cmd.attack_wide, addr, short, 0,
+                                              False, units),
+                            timeout=60.0)
+                    except Exception as exc2:  # noqa: BLE001
+                        return self._agent_error(exc2)
+                except Exception as exc:  # noqa: BLE001
+                    return self._agent_error(exc)
+                if not res.get("active"):
+                    return {"ok": False,
+                            "display": "现在没接管任何部队，打不了。"
+                                       "先说清楚把哪个集团军交给我。",
+                            "hint": "先 claim 一个集团军。"}
+                label = self._place_namer()
+                rows = list(res.get("targets") or [])
+                if not rows:
+                    return {"ok": True,
+                            "display": res.get("note") or "这一轮没有能推的地方。",
+                            "hint": "原样转发。"}
+                owners = res.get("dst_owner") or {}
+                ours = res.get("dst_ours") or {}
+                bits = []
+                seen_name: dict[str, int] = {}
+                for t in rows[:8]:
+                    try:
+                        nm = label(int(t["prov"]))
+                    except Exception:  # noqa: BLE001
+                        nm = f"省{t['prov']}"
+                    # 同一个城市名下挂着好几个省（下西里西亚就有 4 个），
+                    # 光报名字看不出是几处，重名的带上省号。
+                    if nm in seen_name:
+                        nm = f"{nm}·省{t['prov']}"
+                    seen_name[nm] = 1
+                    who = "、".join(sorted(t.get("who") or {})) or "外国"
+                    bits.append(f"{nm}（{who}，{t['units']} 个师）")
+                head = (f"压上去了：{len(rows)} 个接邻的省一起"
+                        f"（{'；'.join(bits)}"
+                        + ("…" if len(rows) > 8 else "") + "）。")
+                if re_note:
+                    head = re_note + "\n" + head
+                # 打的是不是敌国地盘：不是我们的，引擎收令但要宣战才真进去。
+                # 国名优先用"那一格里站着谁"（`who` 是按地址读出来的真名），
+                # `dst_owner` 在名字表冷的时候只有「国家#10」这种序号。
+                who_of = {int(t["prov"]): "、".join(sorted(t.get("who") or {}))
+                          for t in rows}
+                foreign = [int(p) for p, own in ours.items() if own is False]
+                if foreign:
+                    names = set()
+                    for p in foreign:
+                        nm = owners.get(p) or ""
+                        if not nm or nm.startswith("国家#"):
+                            nm = who_of.get(p) or "别国"
+                        names.add(nm)
+                    head += (f"\n这几格现在归 {'、'.join(sorted(names))}"
+                             f"——不是我们的地盘。命令已经下到师头上，"
+                             f"但没宣战的话他们只会开到边境，不会真的开进去。")
+                body = res.get("note") or ""
+                carrying = int(res.get("carrying") or 0)
+                if res.get("verified") and rows and not carrying:
+                    head += ("\n命令发下去了，但回读的时候一个师都没带上这个目标——"
+                             "引擎把令收下没执行。多半是还没宣战："
+                             "宣战之前那一格进不去，师只会原地待着。")
+                elif carrying:
+                    head += f"\n回读确认：{carrying} 个师已经带着这个目标了。"
+                say = ((f"游戏重开过，{re['army']} 重新认领了。" if re_note
+                        else "") + f"{len(rows)} 个省一起压上去了，"
+                       f"{res.get('units', 0)} 个师。")
+                if foreign:
+                    say += (f"那几格还是 {'、'.join(sorted(names))} 的，"
+                            f"没宣战的话他们只会开到边境。")
+                elif carrying:
+                    say += f"{carrying} 个师已经带着目标。"
+                return {"ok": True, "say": say,
+                        "display": head + ("\n" + body if body else ""),
+                        "hint": ("原样转发。**不要说成「已经打下来了」**——"
+                                 "这是把师压上去的令，打没打下来要看下一份简报。"),
+                        "meta": {"targets": len(rows),
+                                 "units": res.get("units", 0),
+                                 "moved": res.get("moved", 0),
+                                 "carrying": carrying,
+                                 "dst_ours": ours,
+                                 "dst_owner": owners,
+                                 "skipped_ally": res.get("skipped_ally") or [],
+                                 "enemies_known": res.get("enemies_known") or []}}
+
+            if act in ("frontplan", "前线计划", "fronts", "几条前线"):
+                # 0.14.0：某国边境分几条前线、每条多少省、缺多少师、
+                # 最近的兵在几跳外（「谁更近」给她，让她说得出口）。
+                if not target.strip():
+                    return {"ok": False,
+                            "display": "看哪个国家的边境？说个国名（如「波兰」）。",
+                            "hint": "让用户点名后重调本工具，target=国名。",
+                            "meta": {"need_target": True}}
+                from . import fronts as _fronts
+                p = await asyncio.wait_for(
+                    asyncio.to_thread(_fronts.plan, cmd, addr, target),
+                    timeout=60.0)
+                if p.get("pending"):
+                    return {"ok": True, "display": str(p.get("note") or ""),
+                            "hint": "原样转发，让用户十几秒后再问一次。"}
+                if not p.get("ok"):
+                    return {"ok": False, "display": str(p.get("note") or ""),
+                            "hint": "原样转发，别编一条线出来。"}
+                label = self._place_namer()
+                lines = [f"{p['target']} 边境分 {len(p['fronts'])} 条前线"
+                         f"（前线只能画在边界上，互不相连的国境各算一条），"
+                         f"共 {p['positions']} 个位置；接管 {p['units']} 个师。"]
+                for f in p["fronts"]:
+                    names = []
+                    for q in f["provs"][:4]:
+                        try:
+                            names.append(label(int(q)))
+                        except Exception:  # noqa: BLE001
+                            names.append(f"省{q}")
+                    h = f["nearest_hops"]
+                    if h <= -2:
+                        nh = f"最近的兵要海运（陆路 {-h - 1} 跳到港，再装船）"
+                    elif h < 0:
+                        nh = "最近的兵走不到"
+                    else:
+                        nh = f"最近的可派师 {h} 跳外"
+                    lines.append(
+                        f"  第{f['idx']}条：{f['size']} 省"
+                        f"（{'、'.join(names)}"
+                        + ("…" if len(f["provs"]) > 4 else "") + "），"
+                        f"对面有兵的省 {f['hot']} 个，我们已驻 {f['ours']} 个，"
+                        f"缺 {f['short']} 个；{nh}。")
+                return {"ok": True, "display": "\n".join(lines),
+                        "hint": "原样转发。要某一条就给那一条派兵，"
+                                "要全部说「包围」。",
+                        "meta": {"target": p["target"],
+                                 "front_count": len(p["fronts"]),
+                                 "positions": p["positions"]}}
+
+            if act in ("stopfollow", "停止跟随", "不跟了"):
+                try:
+                    st = cmd._read_state() or {}
+                    plan = st.get("plan") or {}
+                    if plan.pop("follow", None) is not None:
+                        st["plan"] = plan
+                        cmd._write_state(st)
+                        msg = "好，前线不跟了，我不再自动补位。"
+                    else:
+                        msg = "本来就没在跟随。"
+                    return {"ok": True, "say": msg, "display": msg,
+                            "hint": "原样转发。"}
+                except Exception as exc:  # noqa: BLE001
+                    return self._agent_error(exc)
+
+            if act in ("frontdraw", "派兵到前线", "画这段前线"):
+                # 0.14.0：把 N 个师派到第几条前线（line=序号，空=全部）。
+                if not target.strip():
+                    return {"ok": False,
+                            "display": "哪条前线？先说国家（target=国名；"
+                                       "line 填第几条，不填=全部）。",
+                            "hint": "让用户点名国家；不确定有几条先 frontplan。",
+                            "meta": {"need_target": True}}
+                from . import fronts as _fronts
+                n = 0
+                try:
+                    n = int(str(units).strip() or 0)
+                except ValueError:
+                    n = 0
+                fno = 0
+                try:
+                    fno = int(str(line).strip() or 0)
+                except ValueError:
+                    fno = 0
+                try:
+                    res = await asyncio.wait_for(
+                        asyncio.to_thread(_fronts.draw, cmd, addr, target,
+                                          fno, n, short),
+                        timeout=60.0)
+                except command_mod.CommandError as exc:
+                    if exc.code != "not_claimed":
+                        return self._agent_error(exc)
+                    re = await asyncio.to_thread(cmd.reclaim, addr)
+                    if re is None:
+                        return self._agent_error(exc)
+                    res = await asyncio.wait_for(
+                        asyncio.to_thread(_fronts.draw, cmd, addr, target,
+                                          fno, n, short),
+                        timeout=60.0)
+                if not res.get("active"):
+                    return {"ok": False,
+                            "display": "现在没接管任何部队，派不了。",
+                            "hint": "先 claim 一个集团军。"}
+                label = self._place_namer()
+                head = (f"{res['target']} 第 {res['front'] or '全部'} 条前线："
+                        f"这段 {res['front_size']} 个位置，已驻 {res['garrison']} 个师，"
+                        f"这轮就近派 {res['sent']} 个师。")
+                if res.get("uncovered"):
+                    unl = []
+                    for q in res["uncovered"][:8]:
+                        try:
+                            unl.append(label(int(q)))
+                        except Exception:  # noqa: BLE001
+                            unl.append(f"省{q}")
+                    head += (f"\n还缺 {len(res['uncovered'])} 个位置："
+                             + "、".join(unl) + "。")
+                if res.get("unreachable"):
+                    head += (f"\n{len(res['unreachable'])} 个师够不着"
+                             "（陆路和海运都走不通），原地没动。")
+                if res.get("stayed"):
+                    head += f"\n另有 {res['stayed']} 个师原地待命。"
+                if res.get("carrying"):
+                    head += f"\n回读确认：{res['carrying']} 个师已在行军。"
+                say = (f"往{res['target']}第{res['front'] or 1}条前线派了"
+                       f"{res.get('moved', 0)} 个师。")
+                if res.get("uncovered"):
+                    say += f"还缺 {len(res['uncovered'])} 个位置。"
+                return {"ok": True, "say": say,
+                        "display": head + ("\n" + str(res.get("note") or "")
+                                            if res.get("note") else ""),
+                        "hint": "原样转发。别说成「围死了」，到没到看下一份简报。",
+                        "meta": {"front": res.get("front"),
+                                 "front_count": res.get("front_count"),
+                                 "moved": res.get("moved", 0),
+                                 "carrying": res.get("carrying", 0),
+                                 "uncovered": res.get("uncovered") or []}}
+
+            if act in ("encircle", "包围", "合围", "围住", "围起来"):
+                # 0.13.4：「包围 <国名>」。跟「进攻」的根本区别——进攻打
+                # 接触面（有敌军的格子），包围要**整条国境线**，那是地理题，
+                # 靠 0.13.2 的接壤查询把目标国的边境省一个不漏列出来再摊兵。
+                # （target/country 参数混淆已在函数入口、认人之前纠正。）
+                # `target` 是点名的国名；没点名就反问，并挂起等下一句补上。
+                if not target.strip():
+                    return {"ok": False,
+                            "display": "包围哪个国家？说个国名（比如「包围波兰」）。",
+                            "hint": "让用户点名；拿到国名后重调本工具 "
+                                    "action=encircle、target=国名。",
+                            "meta": {"need_target": True}}
+                re_note = ""
+                try:
+                    res = await asyncio.wait_for(
+                        asyncio.to_thread(cmd.encircle, addr, target, short),
+                        timeout=60.0)
+                except command_mod.CommandError as exc:
+                    if exc.code != "not_claimed":
+                        return self._agent_error(exc)
+                    # 同「画前线」「进攻」：换局自动认领，别让这句令被反问挡断。
+                    re = await asyncio.to_thread(cmd.reclaim, addr)
+                    if re is None:
+                        return self._agent_error(exc)
+                    re_note = f"游戏重开过，我把上次接管的 {re['army']} 重新认领了。"
+                    try:
+                        res = await asyncio.wait_for(
+                            asyncio.to_thread(cmd.encircle, addr, target, short),
+                            timeout=60.0)
+                    except Exception as exc2:  # noqa: BLE001
+                        return self._agent_error(exc2)
+                except Exception as exc:  # noqa: BLE001
+                    return self._agent_error(exc)
+                if not res.get("active"):
+                    return {"ok": False,
+                            "display": "现在没接管任何部队，围不了。"
+                                       "先说清楚把哪个集团军交给我。",
+                            "hint": "先 claim 一个集团军。"}
+                label = self._place_namer()
+                tname = str(res.get("target") or target)
+                sent = list(res.get("sent_rows") or [])
+                uncovered = list(res.get("uncovered") or [])
+                unreachable = list(res.get("unreachable") or [])
+                bits = []
+                for t in sent[:8]:
+                    try:
+                        nm = label(int(t["prov"]))
+                    except Exception:  # noqa: BLE001
+                        nm = f"省{t['prov']}"
+                    nm = f"{nm}（{t['prov']}）"
+                    bits.append(f"{nm} {t['units']} 师")
+                head = (f"包围 {tname}：我方一侧的边境位置共 "
+                        f"{res.get('positions', 0)} 个，"
+                        f"原地驻防 {res.get('garrison', 0)} 个师"
+                        f"（已占 {res.get('covered', 0)} 个），"
+                        f"这轮就近派 {res.get('units', 0)} 个师"
+                        f"（补缺 {res.get('base', 0)}、热点加倍 "
+                        f"{res.get('extra', 0)}）"
+                        + (f"（{'；'.join(bits)}"
+                           + ("…" if len(sent) > 8 else "") + "）" if bits else "")
+                        + "。")
+                if uncovered:
+                    unl = []
+                    for p in uncovered[:8]:
+                        try:
+                            unl.append(f"{label(int(p))}（{p}）")
+                        except Exception:  # noqa: BLE001
+                            unl.append(f"省{p}")
+                    head += (f"\n缺 {len(uncovered)} 个位置没人堵："
+                             f"{'、'.join(unl)}"
+                             + ("…" if len(uncovered) > 8 else "")
+                             + "——师不够，这是实数，不是我漏派。")
+                if unreachable:
+                    head += (f"\n有 {len(unreachable)} 个师够不着边境线"
+                             "（中间隔着非我方的地盘），原地没动。")
+                if res.get("stayed"):
+                    head += f"\n另有 {res['stayed']} 个富余师原地没动（每个位置都够人了）。"
+                if re_note:
+                    head = re_note + "\n" + head
+                body = str(res.get("note") or "")
+                # 目的地全是我方/友邦一侧（0.13.4 起）；万一出现敌国地盘
+                # （控制图刚易手之类）仍要如实说，别让用户以为师会凭空过去。
+                owners = res.get("dst_owner") or {}
+                ours_map = res.get("dst_ours") or {}
+                foreign = [int(p) for p, own in ours_map.items() if own is False]
+                if foreign and res.get("moved"):
+                    head += (f"\n{len(foreign)} 格现在归 "
+                             + "、".join(str(owners.get(p) or f"省{p}")
+                                         for p in foreign[:3])
+                             + "——没宣战的话，师只会开到边境站住。")
+                carrying = int(res.get("carrying") or 0)
+                if res.get("verified") and sent and not carrying:
+                    head += ("\n命令发下去了，但回读时没有师带着行军令——"
+                             "引擎把令收下没执行。多半是路线不通。")
+                elif carrying:
+                    head += f"\n回读确认：{carrying} 个师已在行军。"
+                say = ((f"游戏重开过，{re['army']} 重新认领了。" if re_note
+                        else "") + f"开始包围{tname}："
+                       f"{res.get('moved', 0)} 个师已经开拔。")
+                if uncovered:
+                    say += f"还缺 {len(uncovered)} 个位置的兵。"
+                if unreachable:
+                    say += f"{len(unreachable)} 个师够不着，原地没动。"
+                elif carrying:
+                    say += f"回读确认 {carrying} 个师在行军。"
+                return {"ok": True, "say": say,
+                        "display": head + ("\n" + body if body else ""),
+                        "hint": ("原样转发。**不要说成「围死了」**——这是把师"
+                                 "调往边境的令，到没到、打没打起来看下一份简报；"
+                                 "缺额是实数，别替她圆。"),
+                        "meta": {"target": tname,
+                                 "positions": res.get("positions", 0),
+                                 "covered": res.get("covered", 0),
+                                 "moved": res.get("moved", 0),
+                                 "carrying": carrying,
+                                 "uncovered": uncovered,
+                                 "unreachable": unreachable}}
 
             if act in ("pause", "暂停", "停手"):
                 return {"ok": True,
@@ -2258,6 +2986,68 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         except Exception as exc:  # noqa: BLE001
             return self._agent_error(exc)
 
+    @llm_tool(
+        name="hoi4_command",
+        description=(
+            "**用户用一句话下游戏指令时，把原话原样丢进来。**"
+            "这一条不做理解、不做发挥：认得出是哪道令就当场动手，认不出就"
+            "回一句「这不是道令」，你再按普通聊天接。"
+            "能认的只有这几种（都是用户的原话，别改写、别翻译）："
+            "「画前线 / 铺前线 / 把前线摆开」→ 把接管的部队铺到接邻外国部队的线上；"
+            "「进攻 / 全线压上 / 打过去」→ 接邻的外国省一起压上去；"
+            "「包围波兰 / 合围法国 / 把某国围起来」→ 查该国整条边境线，"
+            "把接管的师摊薄过去（每省至少 1 人）；"
+            "「停手 / 停止进攻」→ 停；"
+            "「把华沙的师调到柏林」→ 调兵；"
+            "「在柏林划一条防线 / 守住华沙」→ 划线；"
+            "「柏林附近有什么部队」→ 报部队；"
+            "「我来指挥第9集团军 / 指挥权给你」→ 接管；"
+            "「你看一下欧洲西部海岸线」→ 看区域。"
+            "**用户说的是这种短促的命令句（尤其是带游戏地名、部队、进攻、防线这些词），"
+            "优先调这个，不要自己拆参数去拼别的工具**——拼错了就是替他乱动部队。"
+            "只有在用户问「怎么样 / 在哪 / 为什么」这类看情况的问题时，才用 "
+            "hoi4_situation / hoi4_frontline / hoi4_take_command 的 brief。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "text": {"type": "string",
+                         "description": "用户的原话，一个字都别改（去掉称呼也行）"},
+            },
+            "required": ["text"],
+        },
+    )
+    async def hoi4_command(self, *, text: str = ""):
+        """把一句原话交给语音那套解析器 —— 和「按住说话」同一条路。
+
+        为什么要多开一个入口：模型手上二十几个工具，"用户说了「进攻」，该调
+        action=attack 还是 hoi4_move_units？" 这一步它经常选错；而选错的代价
+        是把师派到别的省。这里把"认令"这件事收回代码：原话进来，认得出就动，
+        认不出就明说不是令。同一套解析器也跑在按住说话那条路上（`_voice_order`），
+        所以这两条路验一条就是验两条。
+        """
+        text = _s(text).strip()
+        if not text:
+            return {"ok": False, "display": "没听到话。",
+                    "hint": "让用户再说一遍。"}
+        try:
+            res = await asyncio.to_thread(self._voice_order, text)
+        except Exception as exc:  # noqa: BLE001 解析/执行失败要说出来
+            return {"ok": False,
+                    "display": f"这道令没做成：{type(exc).__name__}: {exc}",
+                    "hint": "原样转发，别换个说法重试。"}
+        if res is None:
+            return {"ok": False,
+                    "display": "",
+                    "hint": ("这句话不是游戏指令（比如只是聊天、或者问情况）。"
+                             "按普通聊天接，别硬套成一条令。"),
+                    "meta": {"is_order": False}}
+        say = str(res.get("say") or "").strip()
+        return {"ok": bool(res.get("ok")), "display": say or "办好了。",
+                "hint": "原样转发。这就是插件自己动手做完之后说的话，别改写结论。",
+                "meta": {"is_order": True, "ok": bool(res.get("ok")),
+                         "ask": bool(res.get("ask"))}}
+
     @staticmethod
     def _stale_country_guard(player: dict) -> dict | None:
         """存档不新鲜、又没确认过国家时，只读工具也要先问一句。
@@ -2269,11 +3059,14 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         if hint.get("fresh") or player.get("confirmed"):
             return None
         stale = hint.get("save_date") or "上一份旧存档"
+        # 0.12.11：原话是「我这边的存档是 X 那一局的，**可能不是**你现在这局」。
+        # "可能"是模型最容易被带偏的词——它会顺着这句话去怀疑手上的数据。
+        # 现在只陈述手上有什么、缺什么，不评价像不像。
         return {
             "ok": False,
-            "display": (f"我这边的存档是 {stale} 那一局的，可能不是你现在这局。"
-                        f"你这局玩的是哪国？说一句「我玩的是德国」这样，"
-                        f"我就按你说的认下来（这一局不再问）。"),
+            "display": (f"我手上这份档是 {stale} 的，报的是那份档的局面。"
+                        f"要按国家查，我先确认一下：你这局玩的是哪国？"
+                        f"说一句「我玩的是德国」这样，我就按你说的认下来（这一局不再问）。"),
             "hint": ("先让用户确认国家。确认后重新调用，把 country 填成那个国名。"
                      "不要在这句话前面自己下结论。"),
             "meta": {"need_country": True, "country": player.get("short") or ""},
@@ -2364,6 +3157,8 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             "全军一共多少师、多少集团军、多少集团军群，分在哪些战区。"
             "用户问「我的集团军怎么编的」「第几集团军有多少师」「哪个集团军群」"
             "「每个师在哪」「兵力架构」「编制」时调用。"
+            "**问某集团军/集团军群下面有哪些师，一律用本工具（读存档，秒回），"
+            "不要用实时扫描类工具（要十几秒）**。"
             "数据来自存档（会标日期），不是实时内存；这局没存过盘时会明确说读不到。"
             "**只读。**"
         ),
@@ -2407,6 +3202,116 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         }
 
     @llm_tool(
+        name="hoi4_border",
+        description=(
+            "**查接壤地理：某个国家的国土跟我们控制范围在哪条线上相接**"
+            "（实时版图，不是存档）。country 填国名（如「波兰」）→ 列出该国"
+            "挨着我们疆界的每一个省：挨着我们哪几个省、我们这边站着几个师、"
+            "那个省现在有没有它的部队把守；**country 留空 → 列出所有跟我们"
+            "接壤的国家**及各自接壤省数。"
+            "用户问「波兰边境在哪」「跟谁接壤」「边境上有哪些省」"
+            "「打 X 从哪儿下手」这类**地理**问题时用它。"
+            "它回答的是**边界在哪**，不是敌情——谁站在哪儿用 hoi4_units_near，"
+            "正在打什么用 hoi4_frontline，要动兵用 hoi4_take_command。"
+            "**只读。**"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "country": {"type": "string",
+                            "description": "要查的国名（如「波兰」）；"
+                                           "留空 = 列出全部接壤国家"},
+            },
+            "required": [],
+        },
+    )
+    async def hoi4_border(self, *, country: str = ""):
+        live = self._live()
+        live.mark_tool(25.0)
+        player, err = await self._player_only("")
+        if err is not None:
+            return err
+        res = await asyncio.to_thread(live.border_report,
+                                      player["addr"], _s(country))
+        if res.get("pending"):
+            return {"ok": True, "display": res.get("note") or "",
+                    "hint": "原样转发。版图正在后台扫，让用户马上再问一次。"}
+        if not res.get("ok"):
+            nb = res.get("neighbours") or []
+            lines = [str(res.get("note") or "没查到。")]
+            if nb:
+                lines.append("现在跟我们接壤的有："
+                             + "、".join(n["name"] for n in nb[:12]) + "。")
+            return {"ok": False, "display": "\n".join(lines),
+                    "hint": "原样转发。别编一个国名出来。"}
+
+        label = self._place_namer()
+        age = float(res.get("age") or 0)
+        age_note = (f"\n（版图是 {int(age / 60)} 分钟前扫的，省份易手后会有几分钟延迟。）"
+                    if age > 180 else "")
+        if not res.get("target"):
+            nb = res.get("neighbours") or []
+            if not nb:
+                return {"ok": True,
+                        "display": "这局暂时没有任何国家跟我们接壤。" + age_note,
+                        "hint": "原样转发。"}
+            lines = [f"{res['player']}现在跟 {len(nb)} 个国家接壤：", ""]
+            for n in nb[:14]:
+                guard = "" if not n["unguarded"] else \
+                    f"，其中 {n['unguarded']} 个没有部队把守"
+                lines.append(f"  · {n['name']}：接壤 {n['count']} 个省{guard}")
+            if len(nb) > 14:
+                lines.append(f"  ……共 {len(nb)} 个")
+            lines.append(age_note)
+            lines.append("要细看哪个国家的边境，说它的名字就行。")
+            return {"ok": True, "display": "\n".join(lines),
+                    "hint": "原样转发。**「没有部队把守」只是此刻没人站着**，"
+                            "不代表打得下来，别替她下进攻结论。",
+                    "meta": {"neighbours": nb}}
+
+        rows = list(res.get("rows") or [])
+        head = (f"{res['target']} 与我们（{res['player']}）接壤的省："
+                f"{res.get('count', 0)} 个。")
+        if not rows:
+            return {"ok": True, "display": str(res.get("note") or head),
+                    "hint": "原样转发。不接壤就说打不着，别顺着用户编。"}
+        if age_note:
+            lines.append(age_note.lstrip("\n"))
+        lines = [head, ""]
+        for r in rows[:20]:
+            # 州名会重复（一个州里有好几个省），带上省号才认得出哪格是哪格
+            # ——调兵的令本来就能拿省号说事。
+            nm = f"{label(int(r['prov']))}（{r['prov']}）"
+            seen: list[str] = []
+            for n in r["our_side"]:
+                t = label(n)
+                if t not in seen:
+                    seen.append(t)
+            ours = "、".join(seen[:3])
+            if len(seen) > 3:
+                ours += f" 等 {len(seen)} 处"
+            units = "、".join(f"{k} {v} 个师"
+                              for k, v in r["units"].items()) or "没有部队"
+            lines.append(f"  · {nm}：挨着我们的 {ours}；"
+                         f"我们这边 {r['our_units']} 个师；省内 {units}")
+        if len(rows) > 20:
+            lines.append(f"  ……共 {res['count']} 个")
+        un = res.get("unguarded", 0)
+        if un:
+            lines.append("")
+            lines.append(f"其中 {un} 个省现在没有任何部队把守。")
+        return {"ok": True, "display": "\n".join(lines),
+                "hint": "原样转发。「没有部队把守」只是此刻没人站着；"
+                        "没宣战的话把师压过去也开不进去。",
+                "meta": {"target": res.get("target"),
+                         "count": res.get("count", 0),
+                         "unguarded": res.get("unguarded", 0),
+                         "rows": [{"prov": r["prov"], "units_total":
+                                   r["units_total"],
+                                   "our_units": r["our_units"]}
+                                  for r in rows]}}
+
+    @llm_tool(
         name="hoi4_frontline",
         description=(
             "**前线 / 交火总览**：只报**参与玩家这局战争的国家**（本国、盟友、敌对国）"
@@ -2419,6 +3324,9 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             "「这块地归谁」「谁在进攻」「开局那份情报」时调用。"
             "action=context 是开局时存下的全量快照（含兵力架构）；"
             "action=notes 是后台哨兵的通报。"
+            "**这是只读的：它只报交火，不会画线、不会动兵。**"
+            "用户说「画前线」「铺前线」时**不要**调这个，调 hoi4_take_command 的 "
+            "action=drawfront（引擎画线）。"
             "数据来自实时内存，不是存档；兵力架构那段是存档数据，会标日期。**只读。**"
         ),
         parameters={
@@ -2579,7 +3487,8 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             "出发地和目的地都能直接说州名或城市名（柏林/华沙/莫斯科），也可以给省编号。"
             "说州名（勃兰登堡）时算的是**全州**的师；说城市名（柏林）时只算那一个省。"
             "**这是手操一两个师用的**。要守一条线、要摆开整支部队、要挡住敌人，"
-            "用 hoi4_take_command 的 action=hold 一次说完（它按引擎规则摆，不会撞车）。"
+            "用 hoi4_take_command 的 action=drawfront（引擎画线，部队由引擎自己"
+            "分配，不用你一个个搬）。"
             "用户点了兵种（「那个伞兵师」「装甲师」）就用 unit_type 指定，"
             "不指定就按列表顺序挑（容易挑错）。"
             "默认把出发地里的师全调走；只想调一部分就填 count。"
@@ -2682,19 +3591,28 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         """从最近一份存档快照里取「你是谁」。
 
         存档这边的 watcher 一直在跑，meta 里就有玩家 tag 和中文名。
-        但快照可能很旧（换了一局没存过档），所以要把"多旧"一起带出来——
-        拿一个月前的存档去认现在的国家，会认错人。
+        0.12.11：**"多旧"不再对外输出**。以前这里把 age（文件 mtime 距今秒数）
+        一起带出来，一路拼进工具返回，模型就自己换算成"这份存档是 13 小时前存的"，
+        再补一句"可能不是你现在这局"。要判断是不是这局，看 judge_live 的开局日期，
+        不需要文件年龄。
+
+        0.12.10：`fresh` 不再只看文件 mtime。用户接着打昨天的档时，文件本来
+        就是昨天的，mtime 判据只会让每一次正常读档都变成"可能不是你这局"。
+        watcher 已经判出"游戏这次读的就是这份档"（`is_current`）时就算新鲜。
         """
         snap = cache_mod.read_cache(config.data_dir()) or {}
         meta = snap.get("meta") or {}
         mtime = float(meta.get("save_mtime") or 0)
         age = (time.time() - mtime) if mtime else -1.0
+        judge = meta.get("save_match") or {}
+        # 0.12.11：不再把 age 交出去（它会被拼进工具返回，模型就拿它算"几小时前"）。
+        # fresh 只在内部用：刚存过盘（10 分钟内）或已经判定是这局。
         return {
             "tag": str(meta.get("player") or ""),
             "name": str(meta.get("player_name") or ""),
             "save_date": meta.get("date_text") or "",
-            "age": age,
-            "fresh": 0 <= age < 600,
+            "fresh": bool(judge.get("is_current")) or (0 <= age < 600),
+            "match": judge.get("match") or "unknown",
         }
 
     async def _locate_player(self, country_hint: str = "") -> dict:
@@ -2757,13 +3675,76 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             except Exception:  # noqa: BLE001 翻不出来就原样试，别把路堵死
                 pass
         info = await asyncio.to_thread(live.locate, hint["tag"], want, 0, False)
-        # 用户亲口说了国名 → 记下来，这一局里不再问第二遍
+        # 用户亲口说了国名 → 记下来，这一局里不再问第二遍。
+        # 0.13.4 守门：已确认的国家还在、而这次的国名跟它**对不上**时，
+        # 不许覆盖确认——真机踩过：模型把「包围波兰」的目标国塞进 country
+        # （玩哪国）参数，玩家国被重新确认成波兰，接管名单全体对不上，
+        # 之后用户说什么她都"不听"。允许改写确认的只有两种情况：
+        # ① 之前没有确认；② 这次说的跟存档玩家国一致（真的换了国家）。
+        # 旧确认读不出来时 confirmed_country() 返回 None，自然走①。
         if (country_hint or "").strip():
+            allow = True
+            # 守门读**缓存文件**，不读 confirmed_country()——那条路要做内存
+            # 读，DLL 一争用就抛异常返回 None，守门形同虚设（0.13.4 真机：
+            # 确认又被覆盖成波兰，事后对账发现 confirm 照写不误）。
             try:
-                live.confirm(info["addr"], info["short"])
-                info["confirmed"] = True
-            except Exception:  # noqa: BLE001 记不上就当没记住，不影响这次操作
+                conf_raw = (live._cache_read() or {}).get("confirmed") or {}
+            except Exception:  # noqa: BLE001 读不到缓存就当没有确认
+                conf_raw = {}
+            cur_name = str(conf_raw.get("name") or "")
+            save_name = str(hint.get("name") or "")
+            same_as_save = (want == save_name
+                            or want == str(hint.get("tag") or ""))
+            # 0.14.3：判定抽成纯函数 livegame.player_country_gate（可单测）。
+            # 修真机踩到的缝：cur=（无）时旧判定无条件放行，首次确认就能
+            # 跟存档玩家国矛盾（存档德国、模型塞「波兰」被确认成玩家国，
+            # 之后一切指令拿波兰的部队表对账全场对不上）。
+            allow = livegame.player_country_gate(
+                cur_name, want,
+                str(hint.get("name") or ""), str(hint.get("tag") or ""))
+            # 0.14.7：确认国与存档玩家国矛盾 = 确认缓存脏（历史误确认残留，
+            # cur==want 时 gate 互相印证查不出来）。自愈：清缓存确认 +
+            # 本次调用回落存档玩家国。真机踩案：07:20 误确认波兰写进缓存，
+            # 08:39「包围波兰」时拿波兰国对象对德国名册，75 师全对不上。
+            corrected_note = ""
+            if livegame.confirm_cache_dirty(cur_name, save_name):
+                try:
+                    live.invalidate_confirmed()
+                except Exception:  # noqa: BLE001 清不掉不拦
+                    pass
+                cur_name = ""
+                want = save_name
+                allow = True
+                info = await asyncio.to_thread(
+                    live.locate, hint["tag"], want, 0, False)
+                corrected_note = ("检测到上次的玩家国确认有误（缓存残留"
+                                  "「波兰」），已纠正回存档玩家国。")
+                self._log(f"确认缓存自愈：脏确认已清，回落存档玩家国 {want}")
+            try:
+                from . import logs as _logs
+                from . import config as _config
+                _logs.write(_config.data_dir(),
+                            f"玩家国确认守门：cur={cur_name or '（无）'} "
+                            f"want={want} 与存档一致={same_as_save} "
+                            f"allow={allow}")
+            except Exception:  # noqa: BLE001 记不上日志不影响拦截
                 pass
+            if not allow:
+                info["confirmed"] = False
+                # 提示国跟已确认/存档玩家国矛盾：多半是模型把目标国当成了
+                # 玩家国。这次调用**按存档玩家国来**，别拿错国的部队表
+                # 对账（那样用户看到的就是"接管名单全体对不上"，又是
+                # 一句"不听"）。真换国家必须换存档，存档玩家国自然跟上。
+                fallback = str(hint.get("name") or "") or cur_name
+                if fallback and fallback != want:
+                    info = await asyncio.to_thread(
+                        live.locate, hint["tag"], fallback, 0, False)
+            else:
+                try:
+                    live.confirm(info["addr"], info["short"])
+                    info["confirmed"] = True
+                except Exception:  # noqa: BLE001 记不上就当没记住，不影响这次操作
+                    pass
         info["hint"] = hint
         return info
 
@@ -2822,13 +3803,13 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             if units:
                 msg = (f"我认到你玩的是「{guess}」——对吗？对就说「是我」，"
                        f"不对就说「我玩的是德国」这样。\n"
-                       f"（是按 {stale} 那份旧存档认的，它名下 {len(units)} 个师；"
-                       f"可能不是你现在这局。）")
+                       f"（是按 {stale} 那份存档认的，它名下 {len(units)} 个师。"
+                       f"你确认一下这个国家对不对。）")
             else:
                 msg = (f"你这局玩的是哪国？说一句「我玩的是德国」这样，"
                        f"我马上把这条令办了。\n"
-                       f"（手上只有 {stale} {guess} 那局的旧存档，那国一个师都没有，"
-                       f"跟你现在这局对不上。）")
+                       f"（手上只有 {stale} {guess} 那份存档，它名下没有师。"
+                       f"你说一句国名，我就按你说的认。）")
             return {
                 "ok": False, "display": msg,
                 "hint": ("先让用户确认国家。确认后重新调用，把 country 填成那个国名。"
@@ -3067,40 +4048,31 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             "接管《钢铁雄心4》里的一个集团军并指挥它。"
             "action=brief 返回**战况事实清单**（我方几个师在哪、每个接邻的省里有"
             "哪国几个师、我方邻省能调几个师），里面没有建议也没有排序，打哪由你自己判断；"
-            "action=hold 用 line 点名要守的省，代码按游戏的摆兵规则把部队摆过去；"
-            "line 直接写「前线」「接敌」也可以——那会机械地取「我方挨着交战国的省」，"
-            "**不要反过来问用户要省号**；"
-            "action=advance 推一格（微操的基本动作）：用 target(line) 点名"
-            "**紧挨着我们的那一格**，只让挨着它的我方部队进攻它，别处的守线部队不动；"
-            "action=offensive **画进攻线**（仿原游戏那条）：给 target（目标省）+ "
-            "units（派哪几个师），**整条前线上的部队同时向前压**——战线是一整条"
-            "连续的横线整体前移，不是一个师从一个省宽的缺口往里钻；"
-            "每个出发省各留 1 个填线，后方省让部队整个跟上新战线；"
-            "上一轮还在打的省不重复下令。"
-            "action=offensive_stop 撤掉进攻线。"
-            "**units 用来点名具体哪几个师**（点谁守哪、派谁去打），"
+            "action=efronts 看引擎算好的可画前线清单（66:序号）和命令组（53:序号）；"
+            "action=drawfront **引擎画线（画前线的唯一方式）**：把前线 66:fi 的"
+            "第 idx 段挂到命令组 53:gi，引擎自己分配部队——gi/fi 填 0 自动挑；"
+            "action=advance 推一格（微操的基本动作）：用 target 点名"
+            "**紧挨着我们的那一格**，只让挨着它的我方部队进攻它；"
+            "**units 用来点名具体哪几个师**（add/remove 接管表用），"
             "三种写法都认、可混用逗号分隔：番号「第3山地师」、兵种「装甲/山地/SS/摩托化」、uid「96,97」。"
-            "**推进就用 advance 或 offensive，不要用 move 把师调到远处的敌省**——"
-            "move 会让那支师离开防线、跨好几个省扎进纵深，后路没人接，很容易被切断。"
-            "**守线的部队照样能进攻**：它们就在线上挨着敌人，直接就能打，"
-            "不需要先撤下来，也不会把线抽空。"
-            "用户说「我把第X集团军指挥权给你」「看看战况」「守加来、布鲁塞尔」"
-            "「让第3山地师打克拉科夫」「朝华沙画一条进攻线」「还给我」时使用。"
+            "用户说「我把第X集团军指挥权给你」「看看战况」「画前线」「摆开」"
+            "「让第3山地师打克拉科夫」「还给我」时使用。"
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "action": {"type": "string",
-                           "description": "claim / status / brief / hold / advance / "
-                                          "offensive / offensive_stop / release"},
+                           "description": "claim / status / brief / efronts / "
+                                          "drawfront / advance / release"},
                 "army": {"type": "string", "description": "第9集团军"},
-                "line": {"type": "string",
-                         "description": "要守的地名，逗号隔开；或写「前线」（hold 用）"},
                 "target": {"type": "string",
-                           "description": "要推的那一格 / 进攻线的目标省：省号或地名"},
+                           "description": "advance 推的那一格：省号或地名"},
+                "gi": {"type": "integer", "description": "drawfront：命令组 53:x，留 0 自动挑"},
+                "fi": {"type": "integer", "description": "drawfront：前线 66:x，留 0 自动挑"},
+                "idx": {"type": "integer", "description": "drawfront：第几段，-1 自动"},
                 "units": {"type": "string",
                           "description": "派哪几个师：番号「第3山地师」/兵种「装甲」/uid「96,97」，"
-                                         "逗号分隔（hold / advance / offensive 用）"},
+                                         "逗号分隔（add / remove 用）"},
                 "country": {"type": "string", "description": "玩哪国，平时留空"},
             },
             "required": ["action"],
@@ -3109,10 +4081,11 @@ class HoI4AdvisorPlugin(NekoPluginBase):
     )
     async def entry_take_command(self, action: str = "status", army: str = "",
                                  line: str = "", country: str = "",
-                                 target: str = "", units: str = "", **_):
+                                 target: str = "", units: str = "",
+                                 gi: int = 0, fi: int = 0, idx: int = -1, **_):
         return Ok(await self.hoi4_take_command(
             action=action, army=army, line=line, country=country,
-            target=target, units=units))
+            target=target, units=units, gi=gi, fi=fi, idx=idx))
 
     _trace("3.2 entry_look / entry_take_command 注册完成")
 
@@ -3182,8 +4155,7 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 "display": (
                     f"我按手上那份存档认到你玩的是「{who}」"
                     + (f"（{player['hint']['save_date']} 的档）" if player["hint"]["save_date"] else "")
-                    + "，但这可能不是现在这局。\n"
-                    "认错了国策树就全看错人了，所以先跟你确认一句："
+                    + "。认错了国策树就全看错人了，所以先问你一句："
                     "你这局玩的是哪国？"
                 ),
                 "hint": (
@@ -3461,32 +4433,35 @@ class HoI4AdvisorPlugin(NekoPluginBase):
 
     # ── 划线（作战计划） ──────────────────────────
 
-    @llm_tool(
-        name="hoi4_battle_plan",
-        description=(
-            "**在游戏里真的改作战前线**，而且不碰鼠标：直接改游戏进程里战区前线的省"
-            "份范围，改完调引擎自己的重建函数，跟你在地图上画线效果一样，但不会抢你的前台。"
-            "action=list 先看现在有几条线；defence 改某一条（要说 front 序号和 army_at 地方）；"
-            "clear 撤掉某一条；不传 front 就是新加一条。"
-            "army_at 可以一次说好几个地方，用逗号隔开。"
-            "用户说「守住东边那一片」「这条线改成守柏林」「再给我加一条防线」时调用。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "description": "list 看现状 / defence 改一条 / clear 撤一条（也认中文：列表、防线、删除）",
-                },
-                "army_at": {"type": "string",
-                            "description": "要守的地方：城市名、州名或省编号，好几个用逗号隔开"},
-                "front": {"type": "integer",
-                          "description": "第几条线；不填或 -1 表示新加一条。list 时不用"},
-                "country": {"type": "string", "description": "玩哪国，平时留空"},
-            },
-            "required": ["action"],
-        },
-    )
+    # 0.14.2 下架（画线方向变更：战区 CFront 内存直改＝高风险路线 D，用户已定
+    # 划线一律走 take_command 的 drawfront 引擎画线）。代码保留，等真机验收后
+    # 随旧模拟路线一起删（用户 2026-11-28 定：验收后同版删）。
+    # @llm_tool(
+    #     name="hoi4_battle_plan",
+    #     description=(
+    #         "**在游戏里真的改作战前线**，而且不碰鼠标：直接改游戏进程里战区前线的省"
+    #         "份范围，改完调引擎自己的重建函数，跟你在地图上画线效果一样，但不会抢你的前台。"
+    #         "action=list 先看现在有几条线；defence 改某一条（要说 front 序号和 army_at 地方）；"
+    #         "clear 撤掉某一条；不传 front 就是新加一条。"
+    #         "army_at 可以一次说好几个地方，用逗号隔开。"
+    #         "用户说「守住东边那一片」「这条线改成守柏林」「再给我加一条防线」时调用。"
+    #     ),
+    #     parameters={
+    #         "type": "object",
+    #         "properties": {
+    #             "action": {
+    #                 "type": "string",
+    #                 "description": "list 看现状 / defence 改一条 / clear 撤一条（也认中文：列表、防线、删除）",
+    #             },
+    #             "army_at": {"type": "string",
+    #                         "description": "要守的地方：城市名、州名或省编号，好几个用逗号隔开"},
+    #             "front": {"type": "integer",
+    #                       "description": "第几条线；不填或 -1 表示新加一条。list 时不用"},
+    #             "country": {"type": "string", "description": "玩哪国，平时留空"},
+    #         },
+    #         "required": ["action"],
+    #     },
+    # )
     async def hoi4_battle_plan(self, *, action: str = "defence", army_at: str = "",
                                front: int = -1, country: str = ""):
         """进程内划线：直接改战区前线的省份列表，不碰鼠标。
@@ -3494,6 +4469,9 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         action: list 看现状 / defence 改某条线 / clear 撤某条线 / new 新加一条
         army_at: 要守的地方，可以用逗号隔开好几个
         front:   第几条线（-1 表示新加一条）
+
+        0.14.2 起不再对模型注册（画线一律走 drawfront 引擎画线）；
+        语音链路 kind=defence 还在直调本方法，等验收后一起删。
         """
         action, army_at, country = _s(action), _s(army_at), _s(country)
         act = action.strip().lower()
@@ -3627,25 +4605,26 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 "hint": "原样转发；别打包票说部队一定守得住——线是范围，打不打得看敌人。",
                 "meta": {"action": act, "front": idx, "provinces": ids, "result": r}}
 
-    @plugin_entry(
-        id="hoi4_battle_plan",
-        name="给钢四划线（防线）",
-        description=(
-            "改游戏里的战区前线：看现在有几条、把某一条改成守哪些地方、撤掉一条、新加一条。"
-            "不抢鼠标，直接改游戏进程。用户说「画条防线」「守住东边」「这条线撤了」时使用。"
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "description": "list 看现状 / defence 改一条 / clear 撤一条"},
-                "army_at": {"type": "string", "description": "要守的地方（地名或省编号，可逗号隔开）"},
-                "front": {"type": "integer", "description": "第几条线；-1 表示新加一条"},
-                "country": {"type": "string", "description": "玩哪国，平时留空"},
-            },
-            "required": ["action"],
-        },
-        llm_result_fields=["ok", "display"],
-    )
+    # 0.14.2 下架（同 hoi4_battle_plan 的 llm_tool：画线一律走 drawfront）。
+    # @plugin_entry(
+    #     id="hoi4_battle_plan",
+    #     name="给钢四划线（防线）",
+    #     description=(
+    #         "改游戏里的战区前线：看现在有几条、把某一条改成守哪些地方、撤掉一条、新加一条。"
+    #         "不抢鼠标，直接改游戏进程。用户说「画条防线」「守住东边」「这条线撤了」时使用。"
+    #     ),
+    #     input_schema={
+    #         "type": "object",
+    #         "properties": {
+    #             "action": {"type": "string", "description": "list 看现状 / defence 改一条 / clear 撤一条"},
+    #             "army_at": {"type": "string", "description": "要守的地方（地名或省编号，可逗号隔开）"},
+    #             "front": {"type": "integer", "description": "第几条线；-1 表示新加一条"},
+    #             "country": {"type": "string", "description": "玩哪国，平时留空"},
+    #         },
+    #         "required": ["action"],
+    #     },
+    #     llm_result_fields=["ok", "display"],
+    # )
     async def entry_battle_plan(self, action: str = "list", army_at: str = "",
                                 front: int = -1, country: str = "", **_):
         return Ok(await self.hoi4_battle_plan(
@@ -3730,6 +4709,38 @@ class HoI4AdvisorPlugin(NekoPluginBase):
 
     _trace("3.5 health llm_tool 注册完成，准备 live_status")
 
+    @plugin_entry(
+        id="roster_snapshot",
+        name="接管表",
+        description="面板用：读取接管表（当前被指挥的师）",
+        input_schema={"type": "object", "properties": {}, "required": []},
+        llm_result_fields=["ok", "count"],
+    )
+    async def entry_roster_snapshot(self, **_):
+        try:
+            cmd = self._commander()
+            st = cmd.roster()
+            ids = list(st.get("ids") or [])
+            out = {"ok": True, "army": st.get("army") or "接管表",
+                   "count": len(ids), "units": []}
+            if ids:
+                player, err = await self._player_only("")
+                if err is None:
+                    obs = await asyncio.to_thread(cmd.observe, player["addr"])
+                    label = self._place_namer()
+                    for u in obs["units"][:60]:
+                        try:
+                            nm = label(int(u["prov"]))
+                        except Exception:  # noqa: BLE001
+                            nm = f"省{u['prov']}"
+                        out["units"].append({"uid": int(u["uid"]),
+                                             "prov": int(u["prov"]),
+                                             "where": nm})
+            return out
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "count": 0, "units": [],
+                    "error": f"{type(exc).__name__}: {exc}"}
+
     @llm_tool(
         name="hoi4_live_status",
         description=(
@@ -3779,7 +4790,7 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         lines.append(f"认到的国家：{player['short']}（{player['source']}）")
         if not hint["fresh"] and not player.get("confirmed"):
             lines.append(
-                f"  这条是按「{hint['save_date'] or '未知日期'}」那份存档认的，可能不是现在这局，"
+                f"  这条是按「{hint['save_date'] or '未知日期'}」那份存档认的，"
                 "写操作前我会先跟你确认一次。"
             )
 
@@ -3790,7 +4801,7 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 lines.extend(livegame.LiveGame.describe_units(units, 6))
             elif not hint["fresh"] and not player.get("confirmed"):
                 lines.append(
-                    "  ——这个国家一个师都没有，八成不是你这一局。"
+                    "  ——这个国家没有师。你玩的是哪国？"
                     "直接说「我玩的是德国」这样，我就按你说的认下来（这一局不再问）。"
                 )
         except Exception as exc:  # noqa: BLE001
@@ -4092,6 +5103,137 @@ class HoI4AdvisorPlugin(NekoPluginBase):
     async def entry_world_preview(self, game_dir: str = "", **_):
         return Ok(await asyncio.to_thread(panel_mod.preview_worlds, _s(game_dir).strip()))
 
+    _trace("3.9c2b game_view 装饰前")
+    @plugin_entry(
+        id="game_view",
+        name="游戏状态视图",
+        description="给游戏面板用：游戏连接状态 + 接管账本师清单（名字/省/所属集团军）。",
+        input_schema={"type": "object", "properties": {},
+                      "additionalProperties": False},
+    )
+    async def entry_game_view(self, **_):
+        def build():
+            out = {"connected": False, "player": "", "units": [],
+                   "roster_count": 0, "error": ""}
+            try:
+                live = self._live()
+                ag = live.connect()
+                pid = ag.pid
+                ag.close()
+            except Exception as exc:  # noqa: BLE001
+                out["error"] = f"游戏没连上：{exc}"
+                return out
+            out["connected"] = True
+            out["pid"] = pid
+            hint = self._player_hint()
+            out["player"] = hint.get("name") or hint.get("tag") or ""
+            cmd = self._commander()
+            try:
+                cmd.state()   # 换局失效检查（pid/base/seed）——清掉旧账本
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                r = cmd.roster()
+                out["roster_count"] = len(r.get("ids") or [])
+            except Exception as exc:  # noqa: BLE001
+                out["error"] = f"接管名册读不出来：{exc}"
+                return out
+            try:
+                conf = live.confirmed_country()
+                addr = 0
+                if conf:
+                    addr = ((conf.get("addr")
+                             if isinstance(conf, dict) else conf) or 0)
+                if not addr:
+                    tgt = (live.locate_named(out["player"])
+                           if out["player"] else None)
+                    addr = ((tgt.get("addr") if isinstance(tgt, dict)
+                             else tgt) or 0)
+                obs = cmd.observe(addr)
+                # 师名 → 所属集团军（save OOB 名册 join）
+                name2army = {}
+                for grp in ((json.loads(open(
+                        Path(config.data_dir()) / "state_cache.json",
+                        encoding="utf-8").read()).get("oob") or {}
+                        ).get("army_groups") or []):
+                    for a in grp.get("armies") or []:
+                        for d in a.get("divisions") or []:
+                            name2army[str(d.get("name") or "")] = (
+                                a.get("name") or "")
+                units = []
+                for u in (obs.get("units") or []):
+                    nm = str(u.get("name") or "")
+                    units.append({"name": nm,
+                                  "prov": int(u.get("prov") or 0),
+                                  "army": name2army.get(nm, "")})
+                out["units"] = units
+            except Exception as exc:  # noqa: BLE001
+                out["error"] = f"师位置读不出来：{exc}"
+            return out
+        return Ok(await asyncio.to_thread(build))
+
+    _trace("3.9c2c draw_front 装饰前")
+    @plugin_entry(
+        id="draw_front",
+        name="画前线（引擎编排，后台跑）",
+        description="给游戏面板用：target 填目标国名 → 后台线程自动编排"
+                    "我方与该国的全部前线，立刻返回，用 draw_front_status 轮询进度。",
+        input_schema={
+            "type": "object",
+            "properties": {"target": {"type": "string"}},
+            "required": ["target"],
+            "additionalProperties": False,
+        },
+    )
+    async def entry_draw_front(self, target: str = "", **_):
+        t = _s(target).strip()
+        if not t:
+            return Ok({"ok": False, "error": "缺 target（目标国名）"})
+        if _DEPLOY_JOB.get("running"):
+            return Ok({"ok": False, "error": "已有编排在进行，稍候"})
+        live = self._live()
+
+        def job():
+            _DEPLOY_JOB.update(running=True, progress="定位国家",
+                               result=None, error="")
+            try:
+                from . import frontdraw as _fd
+                tgt = live.locate_named(t)
+                tgt_addr = (tgt.get("addr")
+                            if isinstance(tgt, dict) else tgt) or 0
+                if not tgt_addr:
+                    _DEPLOY_JOB.update(running=False,
+                                       error=f"没认出「{t}」这个国家")
+                    return
+                hint = self._player_hint()
+                ger = live.locate_named(hint.get("name") or "")
+                ger_addr = (ger.get("addr")
+                            if isinstance(ger, dict) else ger) or 0
+                if not ger_addr:
+                    _DEPLOY_JOB.update(running=False, error="没定位到玩家国")
+                    return
+                ed = _fd.EngineDraw(live)
+                r = ed.auto_deploy(t, tgt_addr, ger_addr, guard=True,
+                                   progress=lambda s: _DEPLOY_JOB.update(
+                                       progress=s))
+                _DEPLOY_JOB.update(running=False, result=r, progress="完成")
+            except Exception as exc:  # noqa: BLE001
+                _DEPLOY_JOB.update(running=False,
+                                   error=f"{type(exc).__name__}: {exc}")
+
+        threading.Thread(target=job, daemon=True).start()
+        return Ok({"ok": True, "started": True, "target": t})
+
+    @plugin_entry(
+        id="draw_front_status",
+        name="画前线编排进度",
+        description="给游戏面板用：轮询 draw_front 后台编排的进度与结果。",
+        input_schema={"type": "object", "properties": {},
+                      "additionalProperties": False},
+    )
+    async def entry_draw_front_status(self, **_):
+        return Ok(dict(_DEPLOY_JOB))
+
     _trace("3.9c3 world_build 装饰前")
     @plugin_entry(
         id="world_build",
@@ -4182,6 +5324,37 @@ class HoI4AdvisorPlugin(NekoPluginBase):
     )
     async def entry_startup_progress(self, **_):
         return Ok(panel_mod.startup_progress())
+
+    _trace("3.9c4f startup_parse 装饰前")
+    @plugin_entry(
+        id="startup_parse",
+        name="解析选中的存档",
+        description="给面板用：整份解析用户选中的那份存档（玩家国/日期/师数/编制）。"
+                    "后台线程跑，用 startup_parse_progress 看进度。",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "save_path": {"type": "string", "description": "存档完整路径"},
+                "game_dir": {"type": "string", "description": "游戏目录，省略就自动找"},
+            },
+            "required": ["save_path"],
+            "additionalProperties": False,
+        },
+    )
+    async def entry_startup_parse(self, save_path: str, game_dir: str = "", **_):
+        return Ok(panel_mod.startup_parse(_s(save_path).strip(),
+                                          _s(game_dir).strip()))
+
+    _trace("3.9c4g startup_parse_progress 装饰前")
+    @plugin_entry(
+        id="startup_parse_progress",
+        name="存档解析进度",
+        description="给面板用：查选中存档解析到哪一步了（percent/phase/info/error）。",
+        input_schema={"type": "object", "properties": {},
+                      "additionalProperties": False},
+    )
+    async def entry_startup_parse_progress(self, **_):
+        return Ok(panel_mod.startup_parse_progress())
 
     _trace("3.9c4 world_progress 装饰前")
     @plugin_entry(

@@ -20,6 +20,7 @@
  *   WR <addr> <hexbytes>      -> OK <n>
  *   SCAN <addr> <size> <hexq> -> OK <hexaddr>[,<hexaddr>...]
  *   CALL <addr> <a1> <a2> <a3> <a4>   (main thread) -> OK <rax>
+ *   CALL6 <addr> <a1>..<a6>           (main thread, six args) -> OK <rax>
  *   CALLF <addr> <fa1> <fa2>  (floats in xmm0/xmm1, main thread) -> OK <rax>
  *   MAIN                      -> OK <threadid>   (is current thread the game main thread?)
  *   QUIT                      -> OK bye
@@ -58,8 +59,8 @@
    sockets share an address with SO_REUSEADDR), so we moved and now bind
    exclusively. */
 #define AGENT_PORT 7801
-#define AGENT_VERSION "0.5.1"
-#define AGENT_BUILD "2026-11-08 06:50"
+#define AGENT_VERSION "0.6.0"
+#define AGENT_BUILD "2026-11-28 21:20"
 #define MAX_LINE 4096
 #define MAX_RESP (4u << 20)
 
@@ -144,9 +145,11 @@ typedef struct {
     volatile LONG faulted;    /* 1 = the call raised an exception; see call_guard_veh */
     u64 fn;
     u64 a1, a2, a3, a4;
+    u64 a5, a6;               /* CALL6 only (RootCtor's two stack params) */
     float f1, f2;
     u64 ret;
     int uses_float;
+    int uses6;
 } Job;
 
 static Job g_job;
@@ -269,6 +272,7 @@ static int span_ok(u64 addr, u64 len, int for_write)
 
 typedef u64 (*fn4_t)(u64, u64, u64, u64);
 typedef u64 (*fnf_t)(float, u64, u64, u64);
+typedef u64 (*fn6_t)(u64, u64, u64, u64, u64, u64);
 
 /*
  * Crash guard for engine calls.
@@ -341,7 +345,10 @@ static void run_job(void)
     g_job_tid = GetCurrentThreadId();
     InterlockedExchange(&g_job_guard, 1);
     if (setjmp(g_job_jmp) == 0) {
-        if (g_job.uses_float) {
+        if (g_job.uses6) {
+            fn6_t f = (fn6_t)(uintptr_t)g_job.fn;
+            g_job.ret = f(g_job.a1, g_job.a2, g_job.a3, g_job.a4, g_job.a5, g_job.a6);
+        } else if (g_job.uses_float) {
             fnf_t f = (fnf_t)(uintptr_t)g_job.fn;
             g_job.ret = f(g_job.f1, g_job.a2, g_job.a3, g_job.a4);
         } else {
@@ -410,6 +417,45 @@ static int call_main(u64 fn, int uses_float, u64 a1, u64 a2, u64 a3, u64 a4,
     g_job.f1 = f1; g_job.f2 = 0.0f;
     g_job.ret = 0;
     g_job.uses_float = uses_float;
+    g_job.uses6 = 0;   /* job 槽是共享的：别把上一次 CALL6 的标记带进来 */
+
+    if (!PostMessageA(g_game_hwnd, g_msg_id, 0, 0)) {
+        InterlockedExchange(&g_job.state, 0);
+        return 0;
+    }
+    start = GetTickCount();
+    while (InterlockedCompareExchange(&g_job.state, 3, 3) != 3) {
+        if (GetTickCount() - start > 8000) return 0;
+        Sleep(1);
+    }
+    *out = g_job.ret;
+    return 1;
+}
+
+/*
+ * Six-argument variant. Why it exists:
+ *   COrderNewRootCommand ctor (RVA 0x15ced70) takes rcx..r9 PLUS two stack
+ *   params (u32 0x3e8 -> +0x60, arg6 wrapper -> +0x38 loop). The old CALL
+ *   only feeds four registers, so the p299 draw sequence could not be issued
+ *   through it. Same one-slot job + window-proc hook + VEH guard as CALL;
+ *   only the thunk differs (fn6_t). Win64 pads args 5/6 into the caller's
+ *   stack home area, which a plain C prototype gives us for free.
+ */
+static int call_main6(u64 fn, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6,
+                      u64* out)
+{
+    DWORD start;
+    if (g_game_hwnd == NULL && !install_hook()) return 0;
+    if (g_msg_id == 0) return 0;
+
+    InterlockedExchange(&g_job.state, 1);
+    g_job.fn = fn;
+    g_job.a1 = a1; g_job.a2 = a2; g_job.a3 = a3; g_job.a4 = a4;
+    g_job.a5 = a5; g_job.a6 = a6;
+    g_job.f1 = 0.0f; g_job.f2 = 0.0f;
+    g_job.ret = 0;
+    g_job.uses_float = 0;
+    g_job.uses6 = 1;
 
     if (!PostMessageA(g_game_hwnd, g_msg_id, 0, 0)) {
         InterlockedExchange(&g_job.state, 0);
@@ -795,6 +841,25 @@ static void handle(char* line, char* resp, size_t cap)
             snprintf(resp, cap, "ERR main thread call failed");
         else if (g_job.faulted)
             snprintf(resp, cap, "ERR fault in call to %llx (game survived, state may be dirty)",
+                     (unsigned long long)fn);
+        else
+            snprintf(resp, cap, "OK %llx", (unsigned long long)ret);
+    } else if (!strcmp(cmd, "CALL6")) {
+        /* CALL6 <fn> <a1>..<a6> : six integer args, all HEX (same rule as
+         * CALL — a bare decimal would silently misparse at the first a-f).
+         * Ran on the game main thread through the same guarded job slot. */
+        u64 fn = parse_hex(p, &p);
+        u64 a1 = parse_hex(p, &p);
+        u64 a2 = parse_hex(p, &p);
+        u64 a3 = parse_hex(p, &p);
+        u64 a4 = parse_hex(p, &p);
+        u64 a5 = parse_hex(p, &p);
+        u64 a6 = parse_hex(p, &p);
+        u64 ret = 0;
+        if (!call_main6(fn, a1, a2, a3, a4, a5, a6, &ret))
+            snprintf(resp, cap, "ERR main thread call failed");
+        else if (g_job.faulted)
+            snprintf(resp, cap, "ERR fault in call6 to %llx (game survived, state may be dirty)",
                      (unsigned long long)fn);
         else
             snprintf(resp, cap, "OK %llx", (unsigned long long)ret);

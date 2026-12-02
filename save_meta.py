@@ -11,15 +11,20 @@
     game_unique_id="6b7107a9-5e2d-418e-96d0-655961f651f0"
     session=3558
 
-游戏开着、而这局还没存过盘时，目录里那份"最新的"往往是几个月前另一局的档。
-拿它当现状报，就是最典型的认错人。所以这里除了读头部，还查两件事：
+游戏开着、而这局已经换过局时，目录里那份"最新的"往往是另一局的档。
+拿它当现状报，就是最典型的认错人。所以这里除了读头部，还查三件事：
 
-1. **游戏进程什么时候启动的**（GetProcessTimes）。存档比这次开游戏还早，
-   就说明这次开的游戏往前推的进度，这份档根本没记下来。
-2. **游戏 exe 是哪个版本**（changelog.txt）。存档 1.14.8、游戏 1.16.9，
+1. **游戏这次从哪天开的局**（`logs/game.log` 的 `Start-date:`）。
+   读档开局那一下，它必然等于存档里的日期 —— 这是"读的就是这份档"的硬证据。
+2. **游戏进程什么时候启动的**（GetProcessTimes）。只在"日期对上了、要确认
+   是这局存出来的"时当旁证。**不能单独拿它判"不是同一局"**：用户接着打
+   昨天那份档时，文件 mtime 必然比进程启动早，那会把每一次正常读档都判错
+   （0.12.9 及以前就是这么错的）。
+3. **游戏 exe 是哪个版本**（changelog.txt）。存档 1.14.8、游戏 1.16.9，
    连省/州编号都不是一套，肯定不是同一局。
 
-全程只读文件头和进程信息，不读游戏内存、不调引擎函数、不解析整份存档。
+全程只读文件头和进程信息、读一行游戏日志，不读游戏内存、不调引擎函数、
+不解析整份存档。
 """
 from __future__ import annotations
 
@@ -89,6 +94,33 @@ def _gap_text(seconds: float) -> str:
     if seconds < 86400 * 2:
         return f"{seconds / 3600:.1f} 小时"
     return f"{seconds / 86400:.0f} 天"
+
+
+_DAY_RE = re.compile(r"(\d{4})\D+(\d{1,2})\D+(\d{1,2})")
+
+
+def _date_key(value: Any) -> tuple[int, int, int] | None:
+    """把 "1939.8.14.12" / "1939年8月14日" 之类抠成 (年, 月, 日)。
+
+    存档头里的 `date`、游戏日志 `Start-date:` 是同一个格式（Y.M.D.H）。
+    只比到"天"：读档那一刻，存档日期和开局日期必然是同一天，
+    小时位可能差一位，比到小时会误判成两局。
+    """
+    if isinstance(value, (tuple, list)) and len(value) >= 3:
+        try:
+            return int(value[0]), int(value[1]), int(value[2])
+        except (TypeError, ValueError):
+            return None
+    m = _DAY_RE.search(str(value or ""))
+    if not m:
+        return None
+    try:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    except ValueError:
+        return None
+    if not (1 <= mo <= 12 and 1 <= d <= 31):
+        return None
+    return y, mo, d
 
 
 # ── 头部 ────────────────────────────────────────────────
@@ -315,57 +347,107 @@ def judge_live(
     *,
     live_tag: str = "",
     game: dict | None = None,
+    live_start: str = "",
 ) -> dict:
     """判断这份存档和"现在开着的这局"是什么关系。
 
+    **只认硬证据，证不出来就当它是这局。** 选档那一层（`config.find_best_save`）
+    已经决定"该读哪一份"了；这里再跟它唱反调，用户就会听到
+    "我读的可能不是你这一局" —— 0.12.9 之前就是这么错的。
+
+    `live_start` 是游戏自己 `logs/game.log` 里的 `Start-date:`（这局从哪天开局）。
+    它是这里最关键的证据：**读档开局时，它的日期必然等于存档里的日期**。
+
+    0.12.9 及以前的判据是"存档文件 mtime 早于这次进程启动 = 这局没存过盘"。
+    这条对"接着打昨天那份档"永远成立，于是每一次正常读档都被判成两局。
+    现在 mtime 只在"日期对上了、要确认是这局存出来的"时用作旁证。
+
     match 取值：
-    - `no_save_this_session`：存档比这次开游戏还早，这局没存过盘（最强判据）
-    - `different_game`：存档玩家国和内存里的玩家国不是一个
-    - `version_diff`：存档版本和正在跑的 exe 版本不是一个
-    - `old_save`：存档很久没动过，游戏又没开
-    - `probable_current`：没发现冲突（不等于 100% 是实时，存档永远是快照）
-    - `unknown`：信息不够
+    - `different_game`：内存里认到的玩家国和存档里不是一个（硬证据）
+    - `version_diff`：存档版本和正在跑的 exe 版本不是一个（解析都不可信）
+    - `no_save_this_session`：游戏日志说这局从 A 日开局，存档却是 B 日，
+      又不是这局存出来的 —— 这才是真的"读的不是这一局"
+    - `old_save`：游戏没开，且这份档很久没动过
+    - `probable_current`：就是这局。`loaded=True` 表示游戏这次读的就是它
+    - `unknown`：连玩家国和日期都没有，什么都说不了
     """
     game = game or {}
-    reasons: list[str] = []
-    match = "unknown"
     mtime = float(head.get("mtime") or 0)
     started = float(game.get("started_at") or 0)
     age_days = float(head.get("age_days") or 0)
     player = str(head.get("player") or "")
     save_ver = str(head.get("version_num") or "")
     game_ver = str(game.get("game_version") or "")
+    running = bool(game.get("pid"))
 
-    if game.get("pid") and started > 0 and mtime > 0 and started - mtime > 300:
-        match = "no_save_this_session"
-        reasons.append(f"这份存档比这次开游戏还早 {_gap_text(started - mtime)}")
-    if match == "unknown" and live_tag and player and live_tag.upper() != player.upper():
-        match = "different_game"
-        reasons.append(f"游戏里是 {live_tag}，存档里是 {player}，不是同一个国家")
-    if match == "unknown" and game_ver and save_ver and game_ver != save_ver:
-        match = "version_diff"
-        reasons.append(f"游戏是 {game_ver}，存档是 {save_ver}，省/州编号都不是一套")
-    if match == "unknown" and age_days > 30:
-        match = "old_save"
-        reasons.append(f"这份存档 {age_days:.0f} 天没动过了")
-    if match == "unknown" and (player or head.get("date")):
-        # 进程在，但启动时间和版本一个都没读到 —— 这时候说"没冲突"是瞎乐观，
-        # 宁可老实说"没能确认是不是同一局"。
-        if not (game.get("pid") and not started and not game_ver):
-            match = "probable_current"
+    save_day = _date_key(head.get("date")) or _date_key(head.get("date_text"))
+    live_day = _date_key(live_start)
 
-    if game.get("pid"):
+    reasons: list[str] = []
+    if running:
         ts = time.strftime("%m月%d日 %H:%M", time.localtime(started)) if started else "刚才"
-        reasons.insert(0, f"游戏是 {ts} 启动的" + (f"（{game_ver}）" if game_ver else ""))
-    return {
-        "match": match,
-        "is_current": match == "probable_current",
-        "reasons": reasons,
-        "live_tag": live_tag,
-        "game_version": game_ver,
-        "game_started_at": started,
-        "save_age_days": round(age_days, 1),
-    }
+        reasons.append(f"游戏是 {ts} 启动的" + (f"（{game_ver}）" if game_ver else ""))
+    if live_day:
+        reasons.append(f"这局从 {live_day[0]}年{live_day[1]}月{live_day[2]}日 开的局")
+
+    def verdict(match: str, loaded: bool = False, reason: str = "") -> dict:
+        if reason:
+            reasons.append(reason)
+        return {
+            "match": match,
+            "is_current": match == "probable_current",
+            "loaded": bool(loaded),
+            "reasons": reasons,
+            "live_tag": live_tag,
+            "live_start": live_start,
+            "save_day": list(save_day) if save_day else [],
+            "live_day": list(live_day) if live_day else [],
+            "game_version": game_ver,
+            "game_started_at": started,
+            # 0.12.11：原来这里还回一个 save_age_days（文件 mtime 距今几天）。
+            # 它没有任何判据在用，却会被序列化进工具返回交给模型，模型顺手就说出
+            # "这份存档是 N 天前存的"。判定不需要它，删掉。
+        }
+
+    # ① 内存里认到的玩家国跟存档不是一个 —— 唯一能直接推翻的证据
+    if live_tag and player and live_tag.upper() != player.upper():
+        return verdict("different_game",
+                       reason=f"游戏里是 {live_tag}，存档里是 {player}，不是同一个国家")
+
+    # ② 版本都不是一套，省/州编号对不上，这份数据本来就不能拿来算现在
+    if running and game_ver and save_ver and game_ver != save_ver:
+        return verdict("version_diff",
+                       reason=f"游戏是 {game_ver}，存档是 {save_ver}，省/州编号都不是一套")
+
+    if running and save_day and live_day:
+        if save_day == live_day:
+            return verdict("probable_current", loaded=True,
+                           reason="游戏这次读的就是这份档（开局日期与存档一致）")
+        if save_day > live_day and (not started or mtime >= started - 300):
+            return verdict("probable_current", loaded=True,
+                           reason="这份档是这局存出来的")
+        return verdict(
+            "no_save_this_session",
+            reason=(f"这局是从 {live_day[0]}年{live_day[1]}月{live_day[2]}日 开的，"
+                    f"存档却是 {save_day[0]}年{save_day[1]}月{save_day[2]}日"),
+        )
+
+    if running:
+        # 游戏日志里没有开局日期（日志被删 / 刚起还没刷盘）。
+        # 没法证伪就当它是这局 —— 用户要的是"选哪份就读哪份"，
+        # 不是拿一个猜不出来的东西去否定已经选好的档。
+        if started and mtime and mtime >= started - 300:
+            return verdict("probable_current", loaded=True, reason="这份档是这局存出来的")
+        return verdict("probable_current",
+                       reason="游戏日志里没有开局日期，按选中的这份档来")
+
+    if age_days > 30:
+        # 0.12.11：理由里不再报天数。这个 dict 目前不进工具返回，但它是
+        # "会不会被拿去拼文案"的源头，留着天数迟早又变成她嘴里的一句话。
+        return verdict("old_save", reason="游戏没开，这是一份老档")
+    if player or head.get("date"):
+        return verdict("probable_current")
+    return verdict("unknown")
 
 
 def banner(head: dict, judge: dict, player_label: str = "", live_label: str = "") -> str:
@@ -374,22 +456,20 @@ def banner(head: dict, judge: dict, player_label: str = "", live_label: str = ""
     who = player_label or head.get("player") or "?"
     when = head.get("date_text") or head.get("date") or "?"
     ver = head.get("version_num") or ""
-    age = float(head.get("age_days") or 0)
-    stamp = time.strftime("%Y年%m月%d日", time.localtime(head.get("mtime") or 0)) \
-        if head.get("mtime") else "?"
+    # 0.12.11：横幅里**不写文件什么时候存的、隔了多少天**。
+    # 那句话原来长这样："…（1.16.9），文件是 2026年11月20日 存的，距今 1 天"。
+    # 用户接着打昨天的档时，这句话除了让她怀疑"这不是你现在这局"没有任何用处；
+    # 而"是不是这局"已经由开局日期判定了。要说就说游戏里是哪一天。
     base = f"数据来自 {when} 的 {who} 存档" + (f"（{ver}）" if ver else "")
-    if age >= 1:
-        base += f"，文件是 {stamp} 存的，距今 {age:.0f} 天"
 
     if match == "no_save_this_session":
-        live = live_label or judge.get("game_version") or "现在这局"
-        started = float(judge.get("game_started_at") or 0)
-        gap = _gap_text(started - (head.get("mtime") or 0)) if started else ""
+        day = _date_key(judge.get("live_start"))
+        start_txt = (f"这局是从 {day[0]}年{day[1]}月{day[2]}日 开的，"
+                     if day else "游戏这次开的不是这一局，")
         return (
-            f"※ {base}。这次开的是 {live}（{time.strftime('%m月%d日 %H:%M', time.localtime(started)) if started else '刚才'}启动），"
-            f"存档比它早 {gap}，说明你这局还没存过盘——"
-            "下面这些数字全是旧档的，不是现在的局面，"
-            "别拿它判断当前战况；要看实时情况直接问我前线/部队，或者先在游戏里存一次档。"
+            f"※ {base}。{start_txt}跟这份档不是同一局，"
+            "下面的数字只属于那份档，不能当成现在的局面；"
+            "要看当前情况问我前线 / 部队。"
         )
     if match == "different_game":
         return (
@@ -404,6 +484,11 @@ def banner(head: dict, judge: dict, player_label: str = "", live_label: str = ""
     if match == "old_save":
         return f"※ {base}，已经很久没更新，是存档快照不是实时。"
     if match == "probable_current":
+        if judge.get("loaded"):
+            return (
+                f"※ 数据来自 {when} 的 {who} 存档（游戏这次读的就是这份档），不是实时；"
+                "游戏里往前推了进度，就和这份档不一样。"
+            )
         return (
             f"※ 数据来自 {when} 的 {who} 存档，不是实时；"
             "游戏里的进度只要往前走了，就和这份档不一样。"

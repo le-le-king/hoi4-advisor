@@ -297,6 +297,19 @@ class Agent:
         a = list(args) + [0] * (4 - len(args))
         return int(self.cmd(f"CALL {fn:#x} {a[0]:#x} {a[1]:#x} {a[2]:#x} {a[3]:#x}").split()[1], 16)
 
+    def call6(self, fn: int, *args: int) -> int:
+        """六参主线程调用（CALL6，代理 DLL 0.6.0 起）。
+
+        RootCtor(0x15ced70) 在 rcx..r9 之外还要两个栈参，四参的 CALL 装不下
+        ——这是 p299 画线序列落进插件的先决条件。旧代理会回
+        ``ERR unknown cmd 'CALL6'``，调用方应翻译成「重开游戏换新 DLL」。
+        """
+        a = list(args) + [0] * (6 - len(args))
+        resp = self.cmd(
+            f"CALL6 {fn:#x} {a[0]:#x} {a[1]:#x} {a[2]:#x} {a[3]:#x} {a[4]:#x} {a[5]:#x}"
+        )
+        return int(resp.split()[1], 16)
+
     def malloc(self, size: int, rva_new: int) -> int:
         """用游戏自己的堆分配（`operator new`）。不要用 VirtualAllocEx：
         引擎内部会拿这些块去做扩容/释放，堆不一致照样崩。"""

@@ -41,6 +41,7 @@ __all__ = [
     "startup_saves",
     "startup_status",
     "switch_world",
+    "world_mod_state",
     "world_root",
 ]
 
@@ -207,6 +208,99 @@ def detect_game(game_dir_override: str = "") -> dict:
             "mod_names": [m.name for m in mods],
         })
     return {"ok": bool(out), "game_dirs": out}
+
+
+# ────────────────────────── mod 对得上对不上 ──────────────────────────
+#
+# 0.12.7 之前这里是这么写的：
+#
+#     want_mods = {m.name for m in atlas.discover_mods(game)}
+#     have_mods = {m["name"] for m in meta["mods"]}
+#     if want_mods - have_mods: 报"缺 mod"
+#
+# 按字符串严格比，只要同一个 mod 在两边的**叫法**不一样，就会平白无故
+# 报"缺 mod"。用户改都没改就看见红字（原话：「莫名其妙显示缺 mod」）。
+# 实际会撞上的几种叫法差异：
+#
+#   - 描述文件里是 "The Fire Rises 1.0.6a"，文件夹叫 "The Fire Rises"
+#   - 创意工坊订阅的目录名是一串数字，描述文件里才是中文名
+#   - 有的 mod 名字带全角括号 / 结尾序号（"汉化(简中)" vs "汉化"）
+#   - 世界是更早版本建的，那时 mod 还没改名
+#
+# 所以比较改成**归一化 key 取交集**：空格、标点、版本号、大小写全部忽略，
+# 名字或路径目录名任一能对上就算同一个 mod。
+_MOD_PUNCT = re.compile(r"[\s\-_·.,，。()（）\[\]【】]+")
+_MOD_VER = re.compile(r"v?\d+(?:[._]\d+)*[a-z]?", re.I)
+
+
+def _mod_key(name: str = "", path: str = "") -> str:
+    """把一个 mod 的某种"叫法"归一化成可比字符串。空串表示这个叫法没用。"""
+    out = []
+    for raw in (name, Path(path).name if path else ""):
+        s = str(raw or "").strip().lower()
+        if not s:
+            continue
+        s = _MOD_PUNCT.sub("", s)
+        s = _MOD_VER.sub("", s)          # 去掉 1.0.6a / v2 / 31 这类版本与序号
+        s = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", s)
+        if s:
+            out.append(s)
+    # 名字和目录名归一化后可能撞成同一个，用最长的那个当 key 更稳
+    return max(out, key=len) if out else ""
+
+
+def _mod_keys(m: dict) -> set:
+    keys = {_mod_key(str(m.get("name") or ""), str(m.get("path") or ""))}
+    keys.discard("")
+    return keys
+
+
+def _mod_list(raw) -> list[dict]:
+    """把 meta 里的 mods 统一成 [{name, path}]。
+
+    兼容两种历史格式：`[{name, version, path}]`（现行）和 `["名字"]`（老格式）。
+    """
+    out: list[dict] = []
+    for m in raw or []:
+        if isinstance(m, dict):
+            out.append({"name": str(m.get("name") or ""),
+                        "path": str(m.get("path") or "")})
+        elif isinstance(m, str) and m.strip():
+            out.append({"name": m, "path": ""})
+    return out
+
+
+def world_mod_state(meta: dict, game: dict | None) -> dict:
+    """当前启用的 mod 和这个世界是按哪组 mod 建的，差在哪。
+
+    返回 {same, missing, extra, enabled, world}：
+      missing = 启用了、但这个世界没读进去的（世界的名字会对不上）
+      extra   = 世界里有、现在没启用的（世界可能是按旧组合建的）
+    """
+    have = _mod_list((meta or {}).get("mods"))
+    if not have:
+        # 老格式的 meta 只有 mod_names
+        have = _mod_list((meta or {}).get("mod_names"))
+    want = _mod_list((game or {}).get("mods"))
+
+    have_keys = [_mod_keys(m) for m in have]
+    want_keys = [_mod_keys(m) for m in want]
+
+    def _hit(keys: set, pool: list) -> bool:
+        # 归一化后是空串的（名字全是数字/符号）没法比，退回原字符串比
+        if keys:
+            return any(keys & p for p in pool if p)
+        return False
+
+    missing = [m["name"] for m in want if not _hit(_mod_keys(m), have_keys)]
+    extra = [m["name"] for m in have if not _hit(_mod_keys(m), want_keys)]
+    return {
+        "same": not missing and not extra,
+        "missing": missing,
+        "extra": extra,
+        "enabled": [m["name"] for m in want],
+        "world": [m["name"] for m in have],
+    }
 
 
 def _count_side(files: atlas.WorldFiles) -> dict:
@@ -465,14 +559,17 @@ def _is_stale(meta: dict) -> bool:
 def snapshot(game_dir_override: str = "") -> dict:
     """一次性给全前端要的东西。"""
     game = detect_game(game_dir_override)
+    g0 = (game.get("game_dirs") or [None])[0]
     worlds = []
     cur = current_world_id()
     for meta in atlas.list_worlds(world_root()):
         wid = str(meta.get("id") or "")
+        mods = _mod_list(meta.get("mods")) or _mod_list(meta.get("mod_names"))
         worlds.append({
             "id": wid,
-            "label": ("原版" if not meta.get("mods")
-                      else " + ".join(meta.get("mod_names") or [])),
+            "label": ("原版" if not mods else " + ".join(m["name"] for m in mods)),
+            "mod_names": [m["name"] for m in mods],
+            "mod_state": world_mod_state(meta, g0),
             "game_version": meta.get("game_version") or "",
             "provinces": meta.get("provinces") or 0,
             "states": meta.get("states") or 0,
@@ -485,11 +582,18 @@ def snapshot(game_dir_override: str = "") -> dict:
             "stale": _is_stale(meta),
             "current": wid == cur,
         })
+    # 启用了但读不进来的 mod：这才是用户真会看到的"缺 mod"来源之一，
+    # 必须原样说出来（世界 id 是按 mod 集合算的，少一个就是另一个世界）
+    try:
+        skipped = atlas.discover_mods_report(Path(g0["dir"]))["skipped"] if g0 else []
+    except Exception:  # noqa: BLE001
+        skipped = []
     return {
         "ok": True,
         "game": game,
         "worlds": worlds,
         "current": cur,
+        "skipped": skipped,
         "build": progress(),
         "atlas_dir": str(world_root()),
     }
@@ -596,53 +700,263 @@ def startup_status() -> dict:
     }
 
 
-def startup_saves(game_dir: str = "", limit: int = 40) -> dict:
-    """列出能读的存档，给引导页挑。
+def _s(value: object) -> str:
+    """None 安全的字符串化。面板入口拿到的是前端传来的任意值，别假设类型。"""
+    return "" if value is None else str(value)
 
-    每一项都带**够不够用来判断**的字段：日期、玩家、版本、大小、是不是二进制、
-    以及它大致属于哪个世界（按启用 mod 猜）。
+
+def _save_dir_label(d: Path) -> str:
+    """存档目录的短标签，只为了让人一眼分清"这份档在哪个目录里"。
+
+    一台机器上常有几个都像样的存档目录（便携版自己的、Documents 里的、
+    某个盘根目录的重定向残留），文件名又大量重名（autosave、PRC_xxx），
+    不给标签就只能靠猜。
     """
+    parts = list(Path(d).parts)
+    idx = -1
+    for i, p in enumerate(parts):
+        if str(p).lower() == "paradox interactive":
+            idx = i
+            break
+    base = parts[idx - 1] if idx > 0 else (parts[-1] if parts else str(d))
+    drive = parts[0] if parts and len(str(parts[0])) <= 3 else ""
+    low = str(base).lower()
+    if low == "documents":
+        return "文档目录"
+    return f"{base}（{drive}）" if drive else str(base)
+
+
+def _save_dirs(game_dir: str) -> list[Path]:
+    """要扫哪些目录。给了游戏目录就先用它的，再补上自动探测到的。"""
     dirs: list[Path] = []
-    try:
-        if game_dir:
+    if game_dir:
+        try:
             from . import atlas as _atlas
             u = _atlas.game_user_dir(Path(game_dir))
             if u is not None:
                 dirs.append(Path(u) / "save games")
-        if not dirs:
-            dirs = list(config.detect_save_dirs())
+        except Exception:  # noqa: BLE001 给错目录也不能让列表空着
+            pass
+    try:
+        dirs.extend(Path(x) for x in config.detect_save_dirs())
     except Exception:  # noqa: BLE001
-        dirs = []
-
-    out: list[dict] = []
+        pass
+    seen: set[str] = set()
+    out: list[Path] = []
     for d in dirs:
+        try:
+            key = str(Path(d).resolve()).lower()
+        except OSError:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(Path(d))
+    return out
+
+
+def startup_saves(game_dir: str = "", limit: int = 200) -> dict:
+    """列出能读的存档，给开始页挑。**只读 8 KB 文件头，不解析存档**。
+
+    0.12.1 修的两处：
+    1. 以前 `len(out) >= limit` 的判断写在**每个目录的循环里**，第一个目录
+       （便携版那个，实测 80 份）就把 40 个名额吃满了，另外两个目录（36 + 13 份）
+       一份都列不出来 —— 用户看到的就是"扫不到存档"。
+    2. 现在先把所有目录的文件收齐、按 mtime 全局排序、再截断，并且带上目录标签。
+    """
+    t0 = time.perf_counter()
+    rows: list[dict] = []
+    dir_rows: list[dict] = []
+    for d in _save_dirs(_s(game_dir).strip()):
         if not Path(d).is_dir():
             continue
-        for f in sorted(Path(d).glob("*.hoi4"), key=lambda p: -p.stat().st_mtime):
-            if len(out) >= int(limit):
-                break
+        label = _save_dir_label(Path(d))
+        n_here = 0
+        try:
+            files = list(Path(d).glob("*.hoi4"))
+        except OSError:
+            files = []
+        for f in files:
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            n_here += 1
             try:
                 h = save_meta.head_meta(f)
-                st = f.stat()
             except Exception as exc:  # noqa: BLE001 单个档坏了不能拖垮列表
-                out.append({"path": str(f), "name": f.name, "error":
-                            f"{type(exc).__name__}: {exc}"})
-                continue
-            out.append({
+                h = {"error": f"{type(exc).__name__}: {exc}"}
+            fmt = str(h.get("format") or "")
+            err = ""
+            if h.get("error"):
+                err = str(h["error"])
+            elif not h.get("player"):
+                err = "头部没读到玩家国，可能不是完整存档"
+            rows.append({
                 "path": str(f),
                 "name": f.name,
                 "dir": str(d),
+                "dir_label": label,
                 "player": h.get("player") or "",
                 "date_text": h.get("date_text") or "",
                 "version": h.get("version_num") or "",
-                "format": h.get("format") or "",
+                "format": fmt,
+                "binary": fmt == "binary",
                 "size_mb": round(st.st_size / 1024 / 1024, 1),
                 "mtime": st.st_mtime,
-                "error": "",
+                "error": err,
             })
-    out.sort(key=lambda x: -(x.get("mtime") or 0))
-    return {"ok": True, "saves": out[: int(limit)],
-            "current": (current_world_id() or "")}
+        dir_rows.append({"dir": str(d), "label": label, "count": n_here})
+
+    rows.sort(key=lambda x: -(x.get("mtime") or 0))
+    total = len(rows)
+    cap = max(1, int(limit))
+    out = rows[:cap]
+    return {
+        "ok": True,
+        "saves": out,
+        "count": len(out),
+        "total": total,
+        "truncated": total > len(out),
+        "dirs": dir_rows,
+        "current": (current_world_id() or ""),
+        "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+    }
+
+
+# ── 解析选中的那一份（点中之后才跑，慢活） ──────────────
+#
+# 为什么单独一步：列存档只读 8 KB 文件头，快到不用等；真正"这一局是谁、哪一年、
+# 多少个师"必须整份解析，116 MB 的档要 30 秒上下 —— 这种长度必须在后台线程跑
+# （宿主对单次工具调用有 30 秒看门狗）。所以流程拆成：先列 → 点一份 → 解析 → 再接上。
+
+_PARSE: dict = {
+    "running": False,
+    "ok": False,
+    "percent": 0.0,
+    "phase": "",
+    "error": "",
+    "save": "",
+    "info": {},
+    "seconds": 0.0,
+    "at": 0.0,
+}
+_PARSE_LOCK = threading.Lock()
+
+
+def startup_parse_progress() -> dict:
+    with _PARSE_LOCK:
+        return dict(_PARSE)
+
+
+def startup_parse(save_path: str, game_dir: str = "") -> dict:
+    """解析选中的存档（后台线程，立刻返回）。进度看 startup_parse_progress。"""
+    sp = _s(save_path).strip()
+    if not sp or not Path(sp).is_file():
+        return {"ok": False, "error": "没选存档，或者这个文件不在了"}
+    with _PARSE_LOCK:
+        if _PARSE.get("running"):
+            return {"ok": False, "error": "上一份还在解析，等它跑完"}
+        _PARSE.update({
+            "running": True, "ok": False, "percent": 0.0, "phase": "准备",
+            "error": "", "save": sp, "info": {}, "seconds": 0.0, "at": 0.0,
+        })
+    threading.Thread(target=_parse_runner, args=(sp, _s(game_dir).strip()),
+                     name="hoi4-parse", daemon=True).start()
+    return {"ok": True, "started": True}
+
+
+def _parse_runner(save_path: str, game_dir: str) -> None:
+    def put(**kw) -> None:
+        with _PARSE_LOCK:
+            _PARSE.update(kw)
+
+    def bad(phase: str, msg: str) -> None:
+        put(running=False, ok=False, phase=phase, error=msg, at=time.time())
+
+    started = time.time()
+    sp = Path(save_path)
+    try:
+        put(percent=6.0, phase="读文件头")
+        try:
+            head = save_meta.head_meta(sp)
+        except Exception as exc:  # noqa: BLE001
+            return bad("读文件头", f"头部读不了（{type(exc).__name__}: {exc}）")
+        if head.get("error"):
+            return bad("读文件头", str(head["error"]))
+        # 二进制档（HOI4bin）从 0.9.12 起就能直读（pdx_parser → pdx_binary），
+        # 所以这里不拦。真正解析不了会在下面 load_state 那一步如实报出来。
+        is_binary = (head.get("format") or "") == "binary"
+
+        put(percent=12.0, phase="找游戏目录")
+        game: Path | None = None
+        if game_dir:
+            cand = Path(game_dir)
+            if cand.is_dir():
+                game = cand
+        if game is None:
+            try:
+                dirs = [Path(x) for x in config.detect_game_dirs()]
+            except Exception:  # noqa: BLE001
+                dirs = []
+            if head.get("version_num") and dirs:
+                best = config.pick_game_dir(dirs, str(head.get("version_num")))
+                game = best or (dirs[0] if dirs else None)
+            else:
+                game = dirs[0] if dirs else None
+
+        put(percent=20.0,
+            phase=f"解析存档（{round(sp.stat().st_size / 1048576, 1)} MB，"
+                  f"大档要 30 秒上下）")
+        try:
+            from . import save_state as _ss
+            state = _ss.load_state(sp, game, config.data_dir() / "cache_parse")
+            put(percent=84.0, phase="整理国家和部队")
+            snap = state.snapshot()
+        except Exception as exc:  # noqa: BLE001
+            import traceback as _tb
+            print("[parse]", _tb.format_exc())
+            return bad("解析存档", f"解析失败（{type(exc).__name__}: {exc}）")
+
+        meta = snap.get("meta") or {}
+        army = snap.get("army") or {}
+        tot: dict = {}
+        try:
+            from . import localisation as _loc
+            from . import oob as _oob
+            used = state.game_dir or game
+            loc = _loc.load_localisation(used, config.data_dir() / "cache_parse")
+            oob = _oob.build(state.root, used, loc)
+            tot = oob.get("totals") or {}
+        except Exception:  # noqa: BLE001 编制组不出来不影响"这是哪一局"
+            tot = {}
+
+        info = {
+            "save": str(sp),
+            "name": sp.name,
+            "player": meta.get("player") or head.get("player") or "",
+            "player_name": meta.get("player_name") or "",
+            "date_text": meta.get("date_text") or head.get("date_text") or "",
+            "save_version": meta.get("save_version") or head.get("version_num") or "",
+            "game_version": meta.get("game_version") or "",
+            "states": meta.get("state_count") or 0,
+            "countries": meta.get("country_count") or 0,
+            "divisions": tot.get("divisions") or army.get("师总数") or 0,
+            "armies": tot.get("armies") or 0,
+            "army_groups": tot.get("army_groups") or 0,
+            "theatres": tot.get("theatres") or 0,
+            "moving": army.get("行军中") or 0,
+            "weak": army.get("缺编严重") or 0,
+            "game_dir": str(game or ""),
+            "size_mb": round(sp.stat().st_size / 1048576, 1),
+            "binary": is_binary,
+        }
+        put(percent=100.0, phase="解析完成", running=False, ok=True, error="",
+            info=info, seconds=round(time.time() - started, 1), at=time.time())
+    except Exception as exc:  # noqa: BLE001 后台线程不能静默死
+        import traceback as _tb
+        print("[parse]", _tb.format_exc())
+        bad("未预期错误", f"{type(exc).__name__}: {exc}")
 
 
 def startup_run(save_path: str, game_dir: str = "") -> dict:
@@ -661,6 +975,42 @@ def startup_run(save_path: str, game_dir: str = "") -> dict:
                      args=(str(save_path or ""), str(game_dir or "")),
                      name="hoi4-startup", daemon=True).start()
     return {"ok": True, "started": True}
+
+
+def _wait_game_proc(probe=None, wait: float = 15.0, interval: float = 0.8,
+                    tick=None) -> dict:
+    """等游戏进程出现，返回 `save_meta.game_process()` 那个字典；等不到返回 {}。
+
+    **判据是 pid，不是 "running"**。`game_process()` 返回的是
+    `{pid, exe, started_at, game_dir, game_version}`，**根本没有 running 这个键**。
+    0.12.5 之前这里写的是 `proc.get("running")`，恒为 None —— 游戏明明开着，
+    开始引导也一定停在「等游戏进程：hoi4.exe 没在跑」，后面四步一步都走不到。
+    这是用户报「游戏打开的时候显示检测不到 hoi4.exe」的真因。
+
+    为什么不带缓存：`game_process_cached()` 有 10 秒 TTL，用户刚开游戏就点开始，
+    缓存里还是空的，又会白报一次"没在跑"。这里每次直接枚举进程（toolhelp，1 ms 级）。
+
+    probe / interval / tick 都是给离线回归留的注入口（`_p199` 用假的 probe 跑）。
+    """
+    probe = probe or save_meta.game_process
+    deadline = time.time() + max(0.0, wait)
+    started = time.time()
+    while True:
+        try:
+            proc = probe() or {}
+        except Exception:  # noqa: BLE001 探测失败只等于"还没看到"，不该炸掉整条流程
+            proc = {}
+        if int(proc.get("pid") or 0) > 0:
+            return proc
+        left = deadline - time.time()
+        if left <= 0:
+            return {}
+        if tick:
+            try:
+                tick(time.time() - started)
+            except Exception:  # noqa: BLE001
+                pass
+        time.sleep(min(interval, max(0.05, left)))
 
 
 def _startup_runner(save_path: str, game_dir: str) -> None:
@@ -686,17 +1036,26 @@ def _startup_runner(save_path: str, game_dir: str) -> None:
         _startup_step("找游戏目录", True, str(game))
 
         # ── 2. 游戏进程 ──
+        # 「等」是真的等：最多 15 秒，等的时候进度条在 16%→24% 之间爬，
+        # 用户可以在这一步去把游戏打开（以前是查一次，查不到立刻判死）。
         _startup_set(percent=16.0, phase="等游戏进程")
-        try:
-            proc = save_meta.game_process_cached()
-        except Exception:  # noqa: BLE001
-            proc = {}
-        if not (proc or {}).get("running"):
-            _startup_step("等游戏进程", False, "hoi4.exe 没在跑")
+
+        def _tick(elapsed: float) -> None:
+            _startup_set(percent=16.0 + min(8.0, elapsed),
+                         phase=f"等游戏进程（已等 {int(elapsed)} 秒）")
+
+        proc = _wait_game_proc(wait=15.0, tick=_tick)
+        if not proc:
+            _startup_step("等游戏进程", False, "这 15 秒里没看到 hoi4.exe")
             return bad("等游戏进程",
-                       "游戏没开（或者还在启动画面）。先把游戏开到地图界面，再点重试。")
-        _startup_step("等游戏进程", True,
-                      f"pid={proc.get('pid')} 启动于 {proc.get('started_at_text') or ''}")
+                       "没看到 hoi4.exe。先把游戏开到地图界面（读档或开新局），"
+                       "再点「开始启动」重试。")
+        _startup_set(percent=24.0)
+        started_at = float(proc.get("started_at") or 0)
+        when = ""
+        if started_at > 0:
+            when = "，启动于 " + time.strftime("%m-%d %H:%M:%S", time.localtime(started_at))
+        _startup_step("等游戏进程", True, f"pid={proc.get('pid')}{when}")
 
         # ── 3. 版本 / 偏移 ──
         _startup_set(percent=26.0, phase="校验版本偏移")
@@ -745,11 +1104,12 @@ def _startup_runner(save_path: str, game_dir: str) -> None:
         except Exception as exc:  # noqa: BLE001
             _startup_step("校验存档", False, f"{type(exc).__name__}: {exc}")
             return bad("校验存档", f"这个档读不了（{type(exc).__name__}: {exc}）。")
-        if (head.get("format") or "") == "binary":
-            _startup_step("校验存档", False, "二进制档")
+        if head.get("error") or not head.get("player"):
+            _startup_step("校验存档", False, head.get("error") or "头部读不到玩家国")
             return bad("校验存档",
-                       "这是二进制存档，插件解析不了。在游戏设置里把「压缩存档」"
-                       "关掉，然后重新存一次。")
+                       f"这个档读不了：{head.get('error') or '头部里没有玩家国'}。"
+                       f"换一份，或者进游戏重新存一次档。")
+        # 二进制档（HOI4bin）从 0.9.12 起能直读，不再拦；解析失败会在工具侧如实报。
         _startup_set(
             percent=82.0,
             save=str(sp),
@@ -759,37 +1119,57 @@ def _startup_runner(save_path: str, game_dir: str) -> None:
         _startup_step("校验存档", True,
                       f"{head.get('player')} {head.get('date_text')}")
 
-        # ── 6. 世界数据要跟当前 mod 集合对得上 ──
+        # ── 6. 世界数据要跟当前 mod 集合对得上（对不上只提示，不拦） ──
+        #
+        # 这一处原来有两层坑，叠在一起就是用户看到的那句"莫名其妙缺 mod"：
+        #
+        #   坑一：`read_world_meta(...)` 是**裸名字**，而 panel 这个模块里
+        #         根本没有它（别处写的都是 `atlas.read_world_meta`）→ NameError
+        #   坑二：外层 `except Exception: meta = {}` 把这个 NameError 静默吞掉
+        #
+        # 于是 `meta` 永远是空字典 → 世界的 mod 清单永远是空集 →
+        # 只要启用了任何一个 mod，`want - have` 就非空 → 无条件报"缺 mod：xxx"。
+        # 世界实际上好好的。0.12.0 起就是这样，只是没人走到第 6 步。
+        #
+        # 现在：读 meta 走 `atlas.read_world_meta`，异常只吞 OSError；
+        # 比较换成 `world_mod_state`（归一化 key，叫法不同不算缺）；
+        # 真对不上也只是**提示**，不判红 —— 世界数据照样能用，只是地名可能不准。
         _startup_set(percent=88.0, phase="核对世界数据")
         warns: list[str] = []
         cur = current_world_id()
         meta = {}
         try:
             if cur:
-                meta = read_world_meta(world_root() / cur) or {}
-        except Exception:  # noqa: BLE001
+                meta = atlas.read_world_meta(world_root() / cur) or {}
+        except OSError:  # noqa: BLE001
             meta = {}
-        want_mods: set[str] = set()
         try:
-            from . import atlas as _atlas2
-            want_mods = {m.name for m in _atlas2.discover_mods(game)}
+            enabled = [{"name": m.name, "path": str(m.path)}
+                       for m in atlas.discover_mods(game)]
         except Exception:  # noqa: BLE001
-            want_mods = set()
-        have_mods = set()
-        try:
-            have_mods = {str((m or {}).get("name") or "")
-                         for m in (meta.get("mods") or [])}
-        except Exception:  # noqa: BLE001
-            have_mods = set()
+            enabled = []
+        st = world_mod_state(meta, {"mods": enabled})
         if not cur:
             warns.append("还没有任何世界数据 —— 到「世界资料库」页读一份，"
                          "否则地名/邻接会退回原版快照。")
-            _startup_step("核对世界数据", False, "没有世界数据")
-        elif want_mods - have_mods:
-            miss = "、".join(sorted(x for x in (want_mods - have_mods) if x))
-            warns.append(f"当前世界（{cur}）没包含这些启用的 mod：{miss}。"
-                         f"到「世界资料库」页按当前 mod 重建一份。")
-            _startup_step("核对世界数据", False, f"缺 mod：{miss}")
+            _startup_step("核对世界数据", True,
+                          "还没有世界数据（不影响启动，地名退回原版）")
+        elif not st["same"]:
+            bits = []
+            if st["missing"]:
+                bits.append("世界没读进去：" + "、".join(st["missing"]))
+            if st["extra"]:
+                bits.append("世界多出来：" + "、".join(st["extra"]))
+            detail = "；".join(bits)
+            world_side = " + ".join(st["world"]) or "原版"
+            now_side = " + ".join(st["enabled"]) or "原版"
+            warns.append(
+                f"当前世界（{cur}）是按「{world_side}」建的，"
+                f"你现在启用的是「{now_side}」。{detail}。"
+                f"不影响启动，但省名/州名可能对不上——要准就到「选世界」按现在这组 mod 重读一遍。"
+            )
+            _startup_step("核对世界数据", True,
+                          f"{cur}（{meta.get('provinces')} 省）· {detail}")
         else:
             _startup_step("核对世界数据", True,
                           f"{cur}（{meta.get('provinces')} 省）")

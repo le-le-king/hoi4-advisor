@@ -46,6 +46,14 @@ body {
 .step-dot.on { background: var(--accent-soft); color: var(--accent); }
 .step-dot.on b { background: var(--accent); }
 .step-dot.done b { background: var(--ok); }
+/* 走过的步骤可以点回去；没到过的保持不可点，鼠标也不给手型。
+   点回「开始」以后，前面走过的步骤不再是"已完成"（done），但仍标成淡蓝表示走过了，
+   不然看着像全都没走。 */
+.step-dot.reach { cursor: pointer; }
+.step-dot.reach:not(.done):not(.on) b { background: #c7d2fe; }
+.step-dot.reach:hover { background: #eef2ff; }
+.step-dot.reach:hover b { background: #a5b4fc; }
+.step-dot.reach.on:hover { background: var(--accent-soft); }
 .step-sep { width: 18px; height: 1px; background: var(--line); }
 
 /* ── 卡片 ─────────────────────────────── */
@@ -90,6 +98,65 @@ body {
 .opt .n { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); text-align: right; flex: none; }
 .opt .n b { color: var(--ink); font-size: 15px; }
 
+/* ── 存档下拉（一百多份平铺没法看，收起来）───────── */
+.dd { position: relative; margin-top: 12px; }
+.dd-btn {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  text-align: left; padding: 11px 14px;
+  border: 2px solid var(--line); border-radius: 11px; background: #fff;
+}
+.dd-btn:hover:not(:disabled) { border-color: #c7d2fe; background: #fff; }
+.dd.open .dd-btn { border-color: var(--accent); background: #fff; }
+.dd-lab { flex: none; color: var(--muted); font-size: 12.5px; }
+.dd-main { flex: 1; min-width: 0; }
+.dd-name {
+  display: block; font-size: 13.5px; font-weight: 600; line-height: 1.5;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.dd-meta {
+  display: block; font-size: 11.5px; color: var(--muted); margin-top: 2px;
+  line-height: 1.55; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 箭头用 CSS 画的三角：字体里的 ▾ 在部分系统上细得像个点 */
+.dd-arrow {
+  flex: none; width: 0; height: 0; margin-right: 2px;
+  border-left: 5px solid transparent; border-right: 5px solid transparent;
+  border-top: 6px solid #64748b; transition: transform .15s, border-color .15s;
+}
+.dd.open .dd-arrow { transform: rotate(180deg); border-top-color: var(--accent); }
+
+.dd-panel {
+  position: absolute; z-index: 30; left: 0; right: 0; top: calc(100% + 6px);
+  background: #fff; border: 1px solid var(--line); border-radius: 12px;
+  box-shadow: 0 18px 40px -18px rgba(16, 24, 40, .38), 0 2px 8px rgba(16, 24, 40, .06);
+  overflow: hidden;
+}
+.dd-filter { padding: 8px; border-bottom: 1px solid var(--line); background: #fbfcfd; }
+.dd-filter input {
+  width: 100%; padding: 8px 10px; border: 1px solid #d7dae0; border-radius: 8px;
+  font-family: inherit; font-size: 12.5px; color: var(--ink); background: #fff;
+}
+.dd-filter input:focus {
+  outline: none; border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, .12);
+}
+.dd-list { max-height: 302px; overflow-y: auto; padding: 6px; }
+.dd-item {
+  display: flex; gap: 9px; align-items: flex-start;
+  padding: 9px 10px; border-radius: 9px; border: 1px solid transparent;
+  cursor: pointer;
+}
+.dd-item:hover { background: #f8faff; }
+.dd-item.sel { background: var(--accent-soft); border-color: #c7d2fe; }
+.dd-item.off { opacity: .5; cursor: not-allowed; }
+.dd-tick {
+  flex: none; width: 13px; text-align: center; line-height: 1.6;
+  font-size: 12px; font-weight: 700; color: var(--accent);
+}
+.dd-item .t { font-size: 12.8px; font-weight: 600; word-break: break-all; }
+.dd-item .m { font-size: 11.5px; color: var(--muted); margin-top: 3px; line-height: 1.6; }
+.dd-empty { padding: 16px; text-align: center; font-size: 12.5px; color: var(--muted); }
+
 /* ── 进度 ─────────────────────────────── */
 .bar { height: 9px; border-radius: 6px; background: #e8ebf1; overflow: hidden; margin: 14px 0 10px; }
 .bar > i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #818cf8, var(--accent)); transition: width .35s ease; }
@@ -117,6 +184,33 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .note.warn { background: rgba(245, 158, 11, .09); color: #92400e; }
 .note.err { background: rgba(239, 68, 68, .08); color: #b91c1c; }
 .note ul { margin: 4px 0 0 18px; }
+/* 空的提示条不要留一条灰带（开始页在数据回来之前有几条是空的）*/
+.note:empty { display: none; }
+
+/* ── 世界卡（开始页第一件事：世界读没读） ──
+   0.12.7：开始页的顺序改成"先世界、后存档"，这块就是那个"先"。
+   没读完世界时下面的存档区整块锁住（.locked），别让人先选档再发现地名全错。 */
+.wgate {
+  margin-top: 16px; border: 1px solid var(--line); border-radius: 12px;
+  padding: 14px 16px; background: #fbfcfd;
+}
+.wgate-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.wgate-main { min-width: 0; }
+.wgate-t { font-size: 14px; font-weight: 600; letter-spacing: .2px; }
+.wgate-m { font-size: 12px; color: var(--muted); margin-top: 5px; line-height: 1.7; }
+.wgate .acts { margin-top: 12px; }
+.wgate-warn {
+  margin-top: 10px; padding: 10px 12px; border-radius: 9px;
+  background: rgba(245, 158, 11, .09); color: #92400e;
+  font-size: 12.5px; line-height: 1.75;
+}
+.wgate-warn b { font-weight: 600; }
+
+/* 没读完世界：存档区锁住（灰掉 + 不给点），并压一条说明在上面 */
+#s0-savelock { background: rgba(99, 102, 241, .07); color: #4338ca; }
+#s0-savesec { transition: opacity .15s; }
+#s0-savesec.locked { opacity: .45; pointer-events: none; }
+#s0-savelock.hidden { display: none !important; }
 
 /* ── 世界列表 ─────────────────────────── */
 .wrow {

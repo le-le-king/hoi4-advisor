@@ -256,6 +256,43 @@ def _heap(addr: int) -> bool:
     return HEAP_LO < addr < HEAP_HI and addr % 8 == 0
 
 
+def border_rows(ctrl: dict, adj: dict, my_cid: int, target_cid: int,
+                up: dict, addr_short: dict, player_addr: int) -> list[dict]:
+    """纯计算：目标国**挨着我方疆界**的省，一行一个。单测覆盖这里。
+
+    判据只有一条几何事实：目标国控制的省，其邻省里有**我方控制**的省。
+    跟此刻谁站在那儿、有没有开火统统无关——「波兰边境在哪」是地理题。
+
+    一行：{prov, our_side, our_units, units, units_total}
+      our_side   挨着它的我方省（省号）
+      our_units  这些我方省里我方师数（打的时候从哪儿出兵）
+      units      此刻站在目标省里的部队（{国名: 师数}，空 = 没人把守）
+      units_total 同上总数
+    """
+    rows: list[dict] = []
+    for p, c in ctrl.items():
+        if c != int(target_cid):
+            continue
+        ours = [int(n) for n in (adj.get(p) or [])
+                if ctrl.get(int(n), -1) == int(my_cid)]
+        if not ours:
+            continue
+        # 0 师的占坑条目（部队刚开走、表还没刷新）不算"有人把守"，
+        # 否则明明空着的省会被报成有兵，用户按这个决定打不打就要吃亏。
+        holders = {a: n for a, n in (up.get(p) or {}).items() if int(n) > 0}
+        rows.append({
+            "prov": int(p),
+            "our_side": ours,
+            "our_units": int(sum(
+                (up.get(n) or {}).get(int(player_addr), 0) for n in ours)),
+            "units": {addr_short.get(int(a), f"国家@{a:#x}"): int(n)
+                      for a, n in holders.items()},
+            "units_total": int(sum(holders.values())),
+        })
+    rows.sort(key=lambda r: r["prov"])
+    return rows
+
+
 def _pool_runs(addrs: list[int]) -> tuple[int, list[tuple[int, int]], list[int]]:
     """把实例地址拆成「等步长连续段」+ 零散地址，供整段批量读。
 
@@ -295,6 +332,44 @@ def _pool_runs(addrs: list[int]) -> tuple[int, list[tuple[int, int]], list[int]]
     else:
         singles.extend(start + i * stride for i in range(count))
     return stride, runs, singles
+
+
+def player_country_gate(cur_name: str, want: str,
+                        save_name: str, save_tag: str) -> bool:
+    """玩家国确认守门（纯函数，0.14.3 从工具层的内联判定抽出）。
+
+    返回 allow：这次要不要把 want 当玩家国确认下去。
+
+    规则（用户意图的锚点是**存档玩家国**，见 0.12.9/0.12.10）：
+    - 已有确认国且与 want 不同：只允许与存档一致的改写（0.13.4 规矩）；
+    - **首次确认（无确认国）也不许与存档玩家国矛盾**——0.14.3 补的缝。
+      真机踩过（2026-11-29 07:20）：存档是德国，模型把「波兰」塞进
+      country 参数，cur=（无）时守门直接放行并确认成波兰，之后一切
+      指令拿波兰的部队表对账，全场对不上。真换国家必须换存档，
+      存档玩家国自然跟上；没有存档锚点（save_name 空）时才信用户口供。
+    """
+    same_as_save = (want == (save_name or "") or want == (save_tag or ""))
+    if not want:
+        return True  # 空 want＝没给提示，无从矛盾（调用点缺省回落存档名，不会走到这）
+    if cur_name and cur_name != want:
+        return same_as_save
+    if (not cur_name) and save_name and not same_as_save:
+        return False
+    return True
+
+
+def confirm_cache_dirty(cur_name: str, save_name: str) -> bool:
+    """0.14.7：缓存确认国与存档玩家国矛盾 = 确认缓存脏。
+
+    0.14.3 堵了「不再产生新脏确认」，但历史脏确认（0.14.3 之前写进
+    live_cache.json 的）会一直活着：cur==want 时 gate 放行，两个错值
+    互相印证，永远查不到存档锚点。真机踩案：07:20 误确认波兰写进缓存，
+    08:39「包围波兰」时 cur=波兰==want=波兰 放行 → 拿波兰国对象对德国
+    名册 → 75 师全对不上 → reclaim/encircle 全失败。
+
+    这里的判定不依赖 want：**确认国与存档玩家国矛盾本身就是脏**。
+    """
+    return bool(cur_name and save_name and cur_name != save_name)
 
 
 class LiveGame:
@@ -353,6 +428,23 @@ class LiveGame:
     def _vt(self, name: str) -> int:
         return int(self._sym["classes"][name]["vtable"])
 
+    def game_seed(self) -> int:
+        """局唯一 ID（0.9.8：CGameState+0x798）。读不到返回 0。
+
+        0.15.4 起给接管账本当「换局戳」：seed 变了 = 这局换了，
+        账本自动清零（用户预期：进新游戏接管表应该是空的）。"""
+        try:
+            ag = self.connect()
+            try:
+                gs = ag.q(ag.base + 0x2ED6878)
+                if not gs:
+                    return 0
+                return int(ag.q(gs + 0x798))
+            finally:
+                ag.close()
+        except Exception:  # noqa: BLE001
+            return 0
+
     def _build(self) -> dict:
         return self._sym.get("build") or {}
 
@@ -401,8 +493,15 @@ class LiveGame:
         return ag
 
     def mark_tool(self, seconds: float = 20.0) -> None:
-        """工具正在查：让后台全服扫描让路（DLL 端所有命令串行）。"""
-        self._tool_until = max(self._tool_until, time.monotonic() + seconds)
+        """工具正在查：让后台全服扫描让路（DLL 端所有命令串行）。
+
+        `seconds <= 0` 是**清除**标记：接壤查询要"自己扫一次"全服版图，
+        而全服扫描那条路一看见 tool_active 就让位——不清标记它永远不跑。
+        """
+        if seconds <= 0:
+            self._tool_until = 0.0
+        else:
+            self._tool_until = max(self._tool_until, time.monotonic() + seconds)
 
     def tool_active(self) -> bool:
         return time.monotonic() < self._tool_until
@@ -472,6 +571,24 @@ class LiveGame:
             self._cache_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf8")
         except OSError as exc:
             self._log(f"写 live_cache 失败：{exc}")
+
+    def invalidate_confirmed(self) -> None:
+        """0.14.7：清掉缓存里的玩家国确认（脏确认自愈）。
+
+        触发条件见 livegame.confirm_cache_dirty——确认国与存档玩家国矛盾
+        就是脏（历史误确认/换存档残留），不清的话 want 跟着脏确认走时
+        gate 会互相印证，永远查不到存档锚点。真机踩案（2026-11-29）：
+        07:20 误确认波兰写进缓存，08:39「包围波兰」时拿波兰国对象对德国
+        名册，75 师全对不上，reclaim/encircle 全失败。
+        """
+        try:
+            c = self._cache_read()
+        except Exception:  # noqa: BLE001 读不到就不清
+            return
+        if "confirmed" in c:
+            c.pop("confirmed", None)
+            self._cache_write(c)
+            self._log("玩家国确认缓存与存档玩家国矛盾，已清除（自愈）")
 
     def _countries(self, ag: nekoagent.Agent) -> list[int]:
         """全部 CCountry 实例。扫一次约 14 秒，所以结果要缓存。"""
@@ -586,10 +703,16 @@ class LiveGame:
                 "问用户他这局玩的是哪国；或者先存个档让我读一下。",
             )
 
-        self._cache_write({
+        # 0.13.5：**保留原键的读改写**。以前整份替换，把 `confirmed`
+        #（用户亲口认过的玩家国）一起抹掉——后果是守门读到"无确认"放行，
+        # 模型塞进 country 的目标国（波兰）就能反复覆盖玩家国，接管名单
+        # 全体对不上，用户说什么她都"不听"（0.13.4 真机连踩三次）。
+        c = self._cache_read() or {}
+        c.update({
             "pid": ag.pid, "base": ag.base, "country": picked["addr"],
             "tag": player_tag, "short": picked["short"], "at": int(time.time()),
         })
+        self._cache_write(c)
         self._log(f"玩家国家定位：{picked['short']} @ {picked['addr']:#x}（{source}）")
         c = self._cache_read() or {}
         confirmed = (c.get("confirmed") or {}).get("addr") == picked["addr"]
@@ -933,13 +1056,20 @@ class LiveGame:
         7 场是海战，第 0 个恰好是海战时，原来那句「first_vt == CLandCombat」
         会把整个管理器否掉，然后报出「偏移可能变了」这种误导性结论。
         挑陆战交给 `_combats()` 按 vtable 过滤，这里只认「像不像一个数组」。
+
+        0.13.1 踩的坑：**没开打的局**（比如 1939.8.14 还没宣战波兰）战斗数组
+        是空的——size=0 且 data 指针为 NULL（空 std::vector 就长这样）。
+        原来 `not _heap(data)` 排在 `size == 0` 前面，空数组先把 data 判死，
+        「return True」永远轮不到 → 真管理器被否掉 → 报「没读到战斗管理器/
+        偏移对不上」，哨兵还把这句推进聊天窗，用户以为存档又读坏了。
+        所以 size==0 必须先判：管理器在、只是没仗打。
         """
         try:
             data, cap, size = struct.unpack("<QII", ag.read(addr + 0x10, 16))
-            if not _heap(data) or not (0 <= size <= 512) or size > cap or cap > 4096:
-                return False
             if size == 0:
                 return True
+            if not _heap(data) or not (0 < size <= 512) or size > cap or cap > 4096:
+                return False
             n = min(size, 4)
             sample = struct.unpack(f"<{n}Q", ag.read(data, n * 8))
             return any(_heap(p) for p in sample)
@@ -957,12 +1087,20 @@ class LiveGame:
         return addrs
 
     def units_by_prov(self, ttl: float = 90.0,
-                      peek_only: bool = False) -> dict[int, dict[int, int]]:
+                      peek_only: bool = False,
+                      force: bool = False) -> dict[int, dict[int, int]]:
         """省 -> {国家地址: 师数}。一次全服扫描，缓存 ttl 秒。
 
         `peek_only` 给只读工具用：冷缓存时宁可让 `sides` 留空，也别为了
         「省里恰好有哪些师」再花 15 秒去扫全服，把宿主 30 秒看门狗撞穿。
         攻守方、控制者都不依赖这张表，缺了不影响主线结论。
+
+        `force=True` 是给「画前线 / 进攻」这种**用户亲口下的单条令**用的：
+        它必须知道"我旁边站着谁"，而工具调用本身会把 `tool_active()` 点亮，
+        于是下面那条"工具查询期间收手"的检查会让它**立刻返回空表**——
+        真机表现就是刚重载完说「进攻」得到一句「分布表这会儿是空的」，
+        而且过十秒再问还是空的（工具一调，扫描又收手）。所以这条路显式
+        允许等那一次扫描；扫完缓存就热了，后面的令都是毫秒级。
         """
         if peek_only:
             stamp, _pid, _base, cached = self._units_by_prov_cache
@@ -978,7 +1116,7 @@ class LiveGame:
                 for i, caddr in enumerate(self._countries_cached(ag)):
                     # 工具查询期间主动收手：DLL 端所有命令串行，这份扫描
                     # 真机 15 秒，会把工具每条 RD 都堵在后面。
-                    if (i & 7) == 0 and self.tool_active():
+                    if not force and (i & 7) == 0 and self.tool_active():
                         return {}          # 半成品不写缓存，下一轮重扫
                     try:
                         for _u, prov in self._units_light(ag, caddr):
@@ -1129,6 +1267,63 @@ class LiveGame:
 
     # ── 全服控制版图（0.9.4） ───────────────────
 
+    def _ctl_disk_path(self) -> Path:
+        return self._data_dir / "control_map_cache.json"
+
+    def _ctl_disk_load(self, pid: int, base: int) -> dict | None:
+        """插件重载后从盘上把全服控制图捡回来（0.13.4）。
+
+        为什么必须有这一步：控制图一次要扫 10~30 秒，而缓存只在内存里——
+        插件一重载就全冷，「包围」这类要在**一次工具调用里**用版图的查询
+        只能自己扫，28.57 秒直接撞穿宿主 30 秒看门狗，下令根本没来得及发
+        （0.13.4 真机踩到）。版图按 (游戏 pid, exe 基址) 失效：同一局游戏里
+        重载插件，盘上的这份仍然有效；换局 pid 变了自然用不上，
+        不会把旧局当现在。
+        """
+        try:
+            raw = json.loads(self._ctl_disk_path().read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        try:
+            if (int(raw.get("pid") or 0) != int(pid)
+                    or int(raw.get("base") or 0) != int(base)):
+                return None
+        except (TypeError, ValueError):
+            return None
+        if not raw.get("ok") or not raw.get("prov_ctrl") or not raw.get("names"):
+            return None
+        return raw
+
+    def _ctl_disk_save(self, out: dict, stamp: float) -> None:
+        """扫成功的版图落盘（成功与否都不影响内存缓存，别为写盘抛异常）。"""
+        try:
+            raw = {"pid": out.get("pid"), "base": out.get("base"),
+                   "stamp": stamp, "ok": True,
+                   "prov_ctrl": out.get("prov_ctrl") or {},
+                   "names": out.get("names") or {},
+                   "counts": out.get("counts") or {},
+                   "skipped": out.get("skipped", 0),
+                   "_effective_ttl": out.get("_effective_ttl", 0)}
+            self._ctl_disk_path().write_text(
+                json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001 落盘失败只是少一层兜底
+            self._log(f"控制图落盘失败：{type(exc).__name__}: {exc}")
+
+    def _ctl_disk_adopt(self, disk: dict, pid: int, base: int) -> dict:
+        """把盘上的版图装回内存缓存，返回可直接用的结果字典。"""
+        out = {"ok": True,
+               "total": len(disk.get("prov_ctrl") or {}),
+               "prov_ctrl": disk.get("prov_ctrl") or {},
+               "counts": disk.get("counts") or {},
+               "names": disk.get("names") or {},
+               "skipped": int(disk.get("skipped") or 0),
+               "elapsed": 0.0, "error": "",
+               "pid": pid, "base": base,
+               "from_disk": True,
+               "_effective_ttl": float(disk.get("_effective_ttl") or 0)}
+        self._control_map_cache = (float(disk.get("stamp") or 0), pid, base, out)
+        return out
+
     def control_map_background(self) -> bool:
         """起一个后台线程刷新全服版图；已经在扫就别再起一个。
 
@@ -1152,7 +1347,8 @@ class LiveGame:
         threading.Thread(target=_run, daemon=True, name="hoi4-control-map").start()
         return True
 
-    def control_map(self, ttl: float = 45.0, peek_only: bool = False) -> dict:
+    def control_map(self, ttl: float = 45.0, peek_only: bool = False,
+                max_stale: float | None = None) -> dict:
         """全服：省号 → 控制国序号 + 各国控制省数 + 序号→国名。
 
         `CProvince+0x160` 是控制国 id（10.12 真机验证：13376 个省、277 个
@@ -1186,13 +1382,31 @@ class LiveGame:
             # 30 秒看门狗。这里只读缓存，没扫好就让工具先报交火、后台补版图。
             # **不拿 _ctl_lock**：后台扫描会握着它 20 多秒，四元组赋值本身是
             # 原子的，没必要让工具为读一份缓存排到扫描结束（0.9.7 修的超时）。
+            #
+            # `max_stale` 给「版图慢变」类查询（0.13.2 的接壤地理）用：
+            # 哨兵 ~85 秒扫一次，ttl=45 的窗口落在两次扫描之间就永远 pending
+            # ——真机 0.13.2 连问三次都是「还在后台扫」。接壤线只在省份易手
+            # 时才变，几分钟前的版图照样能回答"边境在哪"，但**必须**把数据
+            # 年龄带回给调用方，由它对用户说实话。
             ag = self.connect()
             try:
                 stamp, cpid, cbase, cached = self._control_map_cache
-                valid = max(ttl, float((cached or {}).get("_effective_ttl", 0)))
+                valid = max(ttl, float(max_stale or 0),
+                            float((cached or {}).get("_effective_ttl", 0)))
                 if (cached and cached.get("ok") and time.time() - stamp < valid
                         and cpid == ag.pid and cbase == ag.base):
-                    return cached
+                    out = dict(cached)
+                    out["age"] = max(0.0, time.time() - stamp)
+                    return out
+                # 内存冷/过期：盘上有同一局的版图就直接捡回来（重载即热，
+                # 免得工具调用里自己扫 20~30 秒撞看门狗——0.13.4）
+                disk = self._ctl_disk_load(ag.pid, ag.base)
+                if disk:
+                    out_d = self._ctl_disk_adopt(disk, ag.pid, ag.base)
+                    dstamp = float(disk.get("stamp") or 0)
+                    if time.time() - dstamp < valid:
+                        out_d["age"] = max(0.0, time.time() - dstamp)
+                        return out_d
             finally:
                 ag.close()
             out = dict(empty)
@@ -1210,6 +1424,12 @@ class LiveGame:
                 if (cached and cached.get("ok") and time.time() - stamp < valid
                         and cpid == ag.pid and cbase == ag.base):
                     return cached
+                disk = self._ctl_disk_load(ag.pid, ag.base)
+                if disk:
+                    out_d = self._ctl_disk_adopt(disk, ag.pid, ag.base)
+                    if (time.time() - float(disk.get("stamp") or 0)
+                            < max(ttl, float(out_d.get("_effective_ttl", 0)))):
+                        return out_d
                 if self.tool_active():
                     return yield_to_tool("取省列表前")
                 t0 = time.time()
@@ -1298,6 +1518,7 @@ class LiveGame:
                     "_effective_ttl": max(ttl, (time.time() - t0) * 2),
                 }
                 self._control_map_cache = (time.time(), ag.pid, ag.base, out)
+                self._ctl_disk_save(out, time.time())
                 self._control_scan_failures = 0
                 self._log(f"全服控制图：{len(prov_ctrl)} 个省、{len(counts)} 个控制国，"
                           f"跳过 {skipped}；整段读 {batched} 个（{len(runs)} 段，"
@@ -1406,6 +1627,197 @@ class LiveGame:
             return set()
         return {int(p) for p, c in ctrl.items() if c in ids}
 
+    # ── 接壤查询 ──────────────────────────────
+
+    def border_report(self, player_addr: int, target: str = "") -> dict:
+        """查某国与我们**控制范围**接壤的省（target 空 = 列全部邻国）。
+
+        为什么必须有这一条：进攻工具打的是「站着敌方**师**的格子」，
+        但「波兰的边境在哪儿」是**地理**问题——邻国国土跟我们疆域在哪条
+        线上相接，跟此刻谁站在那儿无关。没有这一条，模型想打波兰却只能
+        猜省号，或者等波兰的兵恰好站到边境上才能看见它。0.13.2 补的。
+
+        只读：控制图 / 邻接表 / 部队分布全部走缓存；版图冷时起后台扫描
+        并如实说「稍等再问」，不阻塞。
+        """
+        cm = self.control_map(peek_only=True, max_stale=900.0)
+        if not (cm.get("ok") and cm.get("prov_ctrl") and cm.get("names")):
+            # 只读缓存是空的。这里不能干等后台：后台/哨兵的扫描一看见
+            # tool_active 就"让位"，而工具自己又先点亮了 tool_active——
+            # 结果就是谁都不扫，用户连问三次都是"还在后台扫"（0.13.2
+            # 真机踩到）。接壤是用户亲口的地理题，值得自己扫一次
+            # （全服 ~15 秒，30 秒预算够）：先把让位标记清零让扫描放行，
+            # 扫完恢复保护（后面的名字表补读还要靠它）。
+            self.mark_tool(0.0)
+            try:
+                cm = self.control_map(peek_only=False)
+            finally:
+                self.mark_tool(25.0)
+            if not (cm.get("ok") and cm.get("prov_ctrl")
+                    and cm.get("names")):
+                self.control_map_background()
+                return {"ok": False, "pending": True,
+                        "note": "全服版图这会儿扫不动（可能是别的查询"
+                                "占着队列），十几秒后再问一次。"}
+        ctrl = {int(p): int(c) for p, c in cm["prov_ctrl"].items()}
+        names = {int(c): str(n) for c, n in
+                 ((k, v) for k, v in cm["names"].items())}
+        by_name: dict[str, int] = {}
+        for cid, nm in names.items():
+            by_name.setdefault(nm, cid)
+        with self._lock:
+            ag = self.connect()
+            try:
+                my_cid = int(ag.d(player_addr + OFF_COUNTRY_ID))
+            finally:
+                ag.close()
+        adj = self.adjacency()
+        up = self.units_by_prov(peek_only=True)
+        rows_named = self.peek_named(max_age=900)
+        addr_short = {int(r["addr"]): str(r["short"])
+                      for r in rows_named if r.get("addr") and r.get("short")}
+        # 名字表冷的时候驻军国名会掉成「国家@0x…」——边境上的外国就两三个，
+        # 按地址直接补读几十毫秒，用户要听见"波兰"不是十六进制。
+        unknown: set[int] = set()
+        for slot in up.values():
+            for a in (slot or {}):
+                if int(a) not in addr_short:
+                    unknown.add(int(a))
+        if unknown:
+            try:
+                addr_short.update(self.short_of_addrs(sorted(unknown)[:12]))
+            except Exception as exc:  # noqa: BLE001 读不到就用地址兜底
+                self._log(f"接壤驻军国名补读失败：{type(exc).__name__}: {exc}")
+
+        out: dict = {"ok": True, "player": names.get(my_cid, ""), "my_cid": my_cid,
+                     "age": cm.get("age", 0.0)}
+
+        if not (target or "").strip():
+            # 不点名：列出全部与我们接壤的国家及接壤省数、无兵省数
+            agg: dict[int, dict] = {}
+            for p, c in ctrl.items():
+                if c == my_cid:
+                    continue
+                touching = [n for n in adj.get(p, [])
+                            if ctrl.get(int(n), -1) == my_cid]
+                if not touching:
+                    continue
+                d = agg.setdefault(c, {"count": 0, "unguarded": 0})
+                d["count"] += 1
+                if not (up.get(p) or {}):
+                    d["unguarded"] += 1
+            out["neighbours"] = [
+                {"name": names.get(c, f"#{c}"), "cid": c, **d}
+                for c, d in sorted(agg.items(),
+                                   key=lambda kv: -kv[1]["count"])]
+            out["target"] = ""
+            return out
+
+        # 点名：精确 → 唯一包含
+        want = target.strip()
+        t_cid = by_name.get(want)
+        if t_cid is None:
+            cand = [nm for nm in by_name
+                    if want.lower() in nm.lower() or nm.lower() in want.lower()]
+            if len(cand) == 1:
+                t_cid = by_name[cand[0]]
+        if t_cid is None:
+            out["ok"] = False
+            out["not_found"] = want
+            out["note"] = (f"版图上没有叫「{want}」的国家。"
+                           "先说一句谁跟我们接壤（country 留空），"
+                           "照着名单再问。")
+            return out
+        out["target"] = names.get(t_cid, want)
+        out["target_cid"] = t_cid
+        rows = border_rows(ctrl, adj, my_cid, t_cid, up, addr_short,
+                           player_addr)
+        out["rows"] = rows
+        out["count"] = len(rows)
+        out["unguarded"] = sum(1 for r in rows if not r["units"])
+        if not rows:
+            out["controlled_total"] = sum(1 for c in ctrl.values() if c == t_cid)
+            out["note"] = (f"{out['target']} 与我们不接壤"
+                           f"（它控制 {out['controlled_total']} 个省，"
+                           "但挨不着我们的疆界）。")
+        return out
+
+    def encircle_map(self, player_addr: int, target: str) -> dict:
+        """「包围」用的地图包（0.13.4）：我方一侧的边境位置 + 可通行省集合。
+
+        为什么不能拿 border_rows 的**目标国省份**当目的地（0.13.3 真机踩到）：
+        那些省在目标国**境内**——没宣战时师根本进不去，22 个师领了波兰省的令
+        全部原地不动；就算宣了战，从斯洛伐克绕到东普鲁士方向的路径还会斜穿
+        敌国领土，用户看到的就是「边境上的师往别国肚子里跑」。包围的正确落点
+        是**我方这一侧**：挨着目标国、控制者是我方或友邦的省。师站在那里，
+        就是把国境线围住，一步都不用进别国。
+
+        友邦省也算位置（有军事通行权；用户的师驻在附庸国境内时不动它，
+        空缺也允许补到友邦那一侧）。
+
+        返回：{"br": border_report 原样, "positions": {省: {against:[对面目标省],
+        hot:对面有没有敌师}}, "ctrl": 控制图, "pass_cids": 可通行国家序号,
+        "adj": 邻接表, "my_cid", "target"}。br 不 ok 时只带回 br，上层判。
+        """
+        br = self.border_report(player_addr, target)
+        out: dict = {"br": br}
+        if not (br.get("ok") and br.get("rows")):
+            return out          # pending / 查不到 / 不接壤——上层按 br 报
+        cm = self.control_map(peek_only=True, max_stale=900.0)
+        ctrl = {int(p): int(c) for p, c in (cm.get("prov_ctrl") or {}).items()}
+        names = {int(c): str(n) for c, n in (cm.get("names") or {}).items()}
+        if not ctrl or not names:
+            # border_report 刚验过版图是热的，走到这里说明刚好被挤掉了；
+            # 包围是用户亲口的令，值得自己补一扫。
+            self.mark_tool(0.0)
+            try:
+                cm = self.control_map(peek_only=False)
+            finally:
+                self.mark_tool(25.0)
+            ctrl = {int(p): int(c) for p, c in (cm.get("prov_ctrl") or {}).items()}
+            names = {int(c): str(n) for c, n in (cm.get("names") or {}).items()}
+        my_cid = int(br.get("my_cid") or 0)
+        t_cid = int(br.get("target_cid") or 0)
+        adj = self.adjacency()
+        friendly = self._friendly_names()
+        pass_cids = {my_cid} | {cid for cid, n in names.items()
+                                if n in friendly}
+        # 热度表：目标国哪个省此刻有敌师（对面格子的驻军 → 我这一侧算热点）
+        hot_of = {int(r["prov"]): int(r.get("units_total") or 0)
+                  for r in br["rows"]}
+        positions: dict[int, dict] = {}
+        if t_cid and ctrl and adj:
+            for p, c in ctrl.items():
+                if c != t_cid:
+                    continue
+                for nb in adj.get(p) or ():
+                    nb = int(nb)
+                    if ctrl.get(nb, -1) not in pass_cids:
+                        continue
+                    e = positions.setdefault(nb, {"against": [], "hot": False})
+                    e["against"].append(int(p))
+                    if hot_of.get(int(p), 0) > 0:
+                        e["hot"] = True
+        # 部队分布表：占位判定要数**所有**我方师（不只是接管表里的），
+        # 不然边境上别的集团军站着的省会被当成"空缺"（0.14.2 用户指出）。
+        up = self.units_by_prov(peek_only=True)
+        # 驻军是谁家的：占位判定要把**盟友/仆从的部队**也算上，否则盟友守着
+        # 的段会被当成空缺又派一遍（0.14.2 用户指出）。按地址补读短名。
+        up_short: dict[int, str] = {}
+        addrs = {int(a) for slot in up.values() for a in (slot or {})}
+        if addrs:
+            try:
+                up_short = {int(k): str(v) for k, v in
+                            self.short_of_addrs(sorted(addrs)[:80]).items()}
+            except Exception:  # noqa: BLE001 读不到名字就只按自家算
+                up_short = {}
+        out.update({"positions": positions, "ctrl": ctrl,
+                    "up_short": up_short,
+                    "pass_cids": pass_cids, "adj": adj,
+                    "up": up, "my_cid": my_cid,
+                    "target": br.get("target")})
+        return out
+
     def _cached_country_names(self, ag: nekoagent.Agent) -> dict[int, str]:
         """国家序号 → 短名。**只读缓存，绝不触发 SCANALL。**
 
@@ -1424,6 +1836,61 @@ class LiveGame:
         if table and pid == ag.pid and base == ag.base:
             return table
         return {}
+
+    def _friendly_names(self) -> set[str]:
+        """存档里记的「盟国 / 被保障国」短名（`relations.有关系的国家`）。
+
+        只读 watcher 早就写好的快照缓存，不碰存档文件，也不扫内存。
+        来源是存档的 `cached_allies_and_gurantees`——同一局里同盟变化很慢，
+        用存档的就够了；内存里没有可靠的阵营偏移（warscope 那边也只从
+        实战交火反推，前线一安静就认不出来）。
+
+        读不到返回空集，调用方按"不知道谁是友邦"处理，
+        **不要**退化成"只有我自己"（那会把斯洛伐克那几个省判成够不着）。
+        """
+        try:
+            from . import cache as cache_mod
+            snap = cache_mod.read_cache(self._data_dir) or {}
+        except Exception:  # noqa: BLE001 缓存没写出来就按"没有友邦"算
+            return set()
+        rel = snap.get("relations") or {}
+        out: set[str] = set()
+        for item in rel.get("有关系的国家") or []:
+            s = str(item)
+            if "（" in s:              # "斯洛伐克（SLO）" -> "斯洛伐克"
+                s = s.split("（", 1)[0]
+            s = s.strip()
+            if s:
+                out.add(s)
+        return out
+
+    def short_of_addrs(self, addrs) -> dict[int, str]:
+        """给定几个国家**地址**，直接把短名读出来（几个 RD，几十毫秒）。
+
+        为什么要有这条路：`peek_named` 是 900 秒 TTL 的全服扫描，冷的时候
+        `brief` 只能报「国家@0x27878a120f0」——用户看到的是一串十六进制，
+        既不知道是波兰还是斯洛伐克，也没法判断该不该打。接邻的外国一共
+        两三个国家，按需读比扫全服划算得多。
+        """
+        out: dict[int, str] = {}
+        want = [int(a) for a in (addrs or ()) if _heap(int(a or 0))]
+        if not want:
+            return out
+        try:
+            ag = self.connect()
+        except Exception:  # noqa: BLE001 连不上就交给上层报"读不到名字"
+            return out
+        try:
+            for a in want:
+                try:
+                    nm = self._sstr(ag, a + OFF_NAME_SHORT)
+                except (nekoagent.AgentError, RuntimeError):
+                    continue
+                if nm:
+                    out[a] = nm
+        finally:
+            ag.close()
+        return out
 
     def friendly_country_ids(self, ag: nekoagent.Agent,
                              player_addr: int) -> set[int] | None:
@@ -2293,6 +2760,12 @@ class LiveGame:
                     self._log("通行权判定跳过：读不到自己的国家序号，路线只按邻接算")
                 for src, units in by_prov.items():
                     full = self.find_path(src, dst, checker)
+                    via_sea = False
+                    if not full and self._sea_link(src, dst):
+                        # 陆路不通但两端都沿海：游戏里可以海运战略调动。
+                        # 路径只写终点，让引擎自己排港口/装船（0.14.0）。
+                        full = [src, dst]
+                        via_sea = True
                     if not full:
                         # 走不通：看看到底是哪国挡着，别只说"没有通路"
                         why = "没有陆地通路"
@@ -2343,6 +2816,68 @@ class LiveGame:
                         "dst_ours": dst_ours, "dst_owner": dst_owner}
             finally:
                 ag.close()
+
+    def _sea_link(self, src: int, dst: int) -> bool:
+        """src / dst 能否各自走到**我方控制的港口**——跨海战略调动的判据。
+
+        游戏里内陆师也能走：沿自家领土走到港口、装船、在另一个港口上岸。
+        所以判据不是"两端沿海"，而是"两端都能走到港口"（0.14.0）。
+        控制图先读缓存；工具上下文里 peek 常被让位机制挡住，退到盘上那份。
+        """
+        try:
+            cm = self.control_map(peek_only=True, max_stale=900.0)
+            ctrl = {int(k): int(v) for k, v in (cm.get("prov_ctrl") or {}).items()}
+            names = {int(k): str(v) for k, v in (cm.get("names") or {}).items()}
+            if not ctrl:
+                raw = json.loads((self._data_dir / "control_map_cache.json")
+                                 .read_text(encoding="utf-8"))
+                ctrl = {int(k): int(v) for k, v in (raw.get("prov_ctrl") or {}).items()}
+                names = {int(k): str(v) for k, v in (raw.get("names") or {}).items()}
+            if not ctrl:
+                return False
+            ports = {int(k) for k in (json.loads(
+                (Path(__file__).parent / "data" / "ports.json")
+                .read_text(encoding="utf-8")).get("ports") or {})}
+            if not ports:
+                return False
+            friendlies = self._friendly_names()
+            pass_cids = {c for c, n in names.items() if n in friendlies}
+            # 自己的国号必须有——不然连自家领土都过不去（0.14.0 真机：
+            # 只放友邦，BFS 一步都迈不出去，海运判据恒 False）
+            try:
+                conf = self.confirmed_country()
+                if conf:
+                    ag = self.connect()
+                    try:
+                        pass_cids.add(int(ag.d(int(conf["addr"]) + OFF_COUNTRY_ID)))
+                    finally:
+                        ag.close()
+            except Exception:  # noqa: BLE001 读不到就只按友邦走
+                pass
+            adj = self.adjacency()
+
+            def reach_port(start: int) -> bool:
+                seen, fr, d = {start}, [start], 0
+                while fr and d <= 40:
+                    for q in fr:
+                        if q in ports:
+                            return True
+                    nxt = []
+                    for q in fr:
+                        for nb in adj.get(q) or ():
+                            nb = int(nb)
+                            if nb in seen:
+                                continue
+                            if ctrl.get(nb) not in pass_cids and ctrl.get(nb) is not None:
+                                continue
+                            seen.add(nb)
+                            nxt.append(nb)
+                    fr, d = nxt, d + 1
+                return False
+
+            return reach_port(src) and reach_port(dst)
+        except Exception:  # noqa: BLE001 判不了就按陆地规则走，别乱放行
+            return False
 
     def move(self, country: int, unit_addr: int, dst: int, replace: bool = True) -> dict:
         """单个师。kept 成单独方法是因为调试时一次一个更好读。"""

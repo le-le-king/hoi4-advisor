@@ -27,6 +27,9 @@ __all__ = [
     "save_config",
     "detect_save_dirs",
     "find_latest_save",
+    "find_best_save",
+    "load_startup_save",
+    "live_start_date",
     "detect_game_dirs",
     "resolve_paths",
 ]
@@ -281,9 +284,74 @@ def find_latest_save(save_dir: Path, prefer_autosave: bool = True) -> Path | Non
 # 存档文件名里出现这些词的是副本/快捷方式，不是正在玩的档
 _SKIP_MARKERS = ("副本", "快捷方式", " - copy", "_copy")
 
+_STARTUP_NAME = "startup.json"
 
-def find_best_save(save_dirs: list[Path], explicit: str | None = None) -> Path | None:
-    """跨目录挑"最近在玩的那一份"。
+
+def load_startup_save() -> str:
+    """面板上「接上这局」选的那份存档。读不到就返回空串。
+
+    为什么值得读它：面板用 A 档接上，watcher 却按 mtime 挑最新的 B 档，
+    用户就会看到"面板写着 GER 1939，她张嘴说的是中国 2020"。
+    面板的选择是**人的明确意图**，比"哪个文件更新"可靠。
+    """
+    try:
+        raw = json.loads((data_dir() / _STARTUP_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+    return str(raw.get("save") or "").strip()
+
+
+_START_RE = re.compile(r"Start-date:\s*([0-9]{1,4}\.[0-9]{1,2}\.[0-9]{1,2}(?:\.[0-9]{1,2})?)")
+
+
+def live_start_date(save_dirs: list[Path]) -> str:
+    """游戏**这次**读的档的开局日期，从游戏自己的 logs/game.log 里拿。
+
+    每次载入单人局，HOI4 都会写一行 `Start-date: 1939.8.14.12`；游戏日志
+    每次启动会重写，所以这个值反映的就是当下这一局，不是上一局的残留。
+
+    用途：给"面板锚点"当否决票。用户可能在游戏里直接换了另一局而没动面板，
+    这时锚点已经过期，不能再拿它去盖掉真实情况。
+
+    拿不到（日志被删/格式变了/游戏没开）就返回空串，调用方按"没意见"处理。
+    """
+    best: tuple[float, Path] | None = None
+    for d in save_dirs:
+        log = d.parent / "logs" / "game.log"
+        try:
+            st = log.stat()
+        except OSError:
+            continue
+        if best is None or st.st_mtime > best[0]:
+            best = (st.st_mtime, log)
+    if best is None:
+        return ""
+    try:
+        text = best[1].read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    hits = _START_RE.findall(text)
+    return hits[-1] if hits else ""
+
+
+def find_best_save(save_dirs: list[Path], explicit: str | None = None,
+                   anchor: str | None = None,
+                   live_date: str = "") -> Path | None:
+    """跨目录挑"现在在玩的那一份"。
+
+    三种输入，优先级从高到低：
+
+    1. `explicit`（配置里写死的 save_file）—— 用户自己钉的，无条件用。
+    2. `anchor` + `live_date`（0.12.9 新增）—— 面板「接上这局」选的那份，
+       按它头里的 `game_unique_id` 认出**同一局的所有存档**，取其中最新的一份。
+       为什么需要这一步：老逻辑只认 mtime 最新，用户接着打昨天那份 GER 1939、
+       而今早存过一份 PRC 2020 时，解析器会跑去读 PRC，张口报中国的局面
+       —— 面板却老老实实写着 GER，自相矛盾。
+       否决票：`live_date`（游戏 logs/game.log 的 Start-date）跟这一局任何
+       一份都对不上，说明用户已经在游戏里换了局、锚点过期，退回第 3 条。
+    3. 谁 mtime 最新就是谁（原逻辑，见下面那段说明）。
 
     为什么不能按目录顺序取第一个：这台机器有多个存档目录
     （Documents、便携版游戏自己的 Paradox Interactive、盘根 PerfLogs 残留），
@@ -308,8 +376,18 @@ def find_best_save(save_dirs: list[Path], explicit: str | None = None) -> Path |
         if p.is_file():
             return p
 
+    # 锚点那一局的身份证。读不出来就当没锚点（退回纯 mtime 逻辑）。
+    anchor_uid = ""
+    if anchor:
+        ap = Path(anchor)
+        if ap.is_file():
+            ah = save_meta.head_meta(ap)
+            if not ah.get("error"):
+                anchor_uid = str(ah.get("game_unique_id") or "")
+
     newest_readable: tuple[float, Path] | None = None
     newest_other: tuple[float, Path, dict] | None = None
+    campaign: list[tuple[float, Path, dict]] = []
     for d in save_dirs:
         if not d.is_dir():
             continue
@@ -328,12 +406,24 @@ def find_best_save(save_dirs: list[Path], explicit: str | None = None) -> Path |
             if st.st_size < 1024:
                 continue
             head = save_meta.head_meta(f)
+            if anchor_uid and str(head.get("game_unique_id") or "") == anchor_uid:
+                campaign.append((st.st_mtime, f, head))
             if not head.get("error") and head.get("player"):
                 if newest_readable is None or st.st_mtime > newest_readable[0]:
                     newest_readable = (st.st_mtime, f)
             else:
                 if newest_other is None or st.st_mtime > newest_other[0]:
                     newest_other = (st.st_mtime, f, head)
+
+    # 面板锚点：同一局里最新的那份。live_date 对不上就是锚点过期（用户已经在
+    # 游戏里换了局），直接放弃锚点走下面的老逻辑，别拿旧局盖住真相。
+    if anchor_uid and campaign:
+        pool = campaign
+        if live_date:
+            hit = [c for c in campaign if str(c[2].get("date") or "") == live_date]
+            pool = hit if hit else []
+        if pool:
+            return max(pool, key=lambda c: c[0])[1]
 
     if newest_other is not None:
         o_mt, o_path, o_head = newest_other
@@ -561,8 +651,12 @@ def resolve_paths(cfg: dict | None = None) -> dict:
     """把配置和自动探测合成一份可用路径。
 
     返回 {"save_dir", "save_file", "game_dir", "save_dirs_all", "game_dirs_all",
-          "save_head", "game"}
+          "save_head", "game", "live_start"}
     任何一项都可能是 None / 空列表，由调用方决定怎么提示。
+
+    `live_start` 是游戏 `logs/game.log` 里这局的开局日期，0.12.10 起随包返回，
+    给 `save_meta.judge_live` 当"读的是不是这一局"的硬证据（读档开局那一下，
+    它必然等于存档里的日期）。
 
     0.9.8 修了一个隐蔽的错位：老代码用
     `version\\s*=\\s*\"?([^\\s\"\\n]+)` 抠头 2048 字节，
@@ -581,7 +675,15 @@ def resolve_paths(cfg: dict | None = None) -> dict:
     if not save_dirs:
         save_dirs = detect_save_dirs()
 
-    save_file = find_best_save(save_dirs, (cfg.get("save_file") or "").strip() or None)
+    # 挑档的三层：配置里钉死的 > 面板「接上这局」选的那一局 > mtime 最新。
+    # 中间那层是 0.12.9 补的，见 find_best_save 的 docstring。
+    explicit = (cfg.get("save_file") or "").strip() or None
+    live_date = live_start_date(save_dirs)
+    save_file = find_best_save(
+        save_dirs, explicit,
+        anchor=None if explicit else (load_startup_save() or None),
+        live_date=live_date,
+    )
     save_dir = save_file.parent if save_file else None
     head = save_meta.head_meta(save_file) if save_file else {}
     game = save_meta.game_process_cached(str(cfg.get("game_exe") or "hoi4.exe"))
@@ -606,4 +708,6 @@ def resolve_paths(cfg: dict | None = None) -> dict:
         "save_head": head,
         "game": game,
         "binary_blocker": blocker,
+        # 游戏日志里这局的开局日期（"1939.8.14.12"），判定"读的是不是这一局"用
+        "live_start": live_date,
     }

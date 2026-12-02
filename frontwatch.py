@@ -162,6 +162,9 @@ class FrontWatch:
         # **线是她画的**（目标 + 派哪几个师都是她定的），这里只是接着执行，
         # 和 0.9.18 拆掉的那个"哨兵自己决定打哪"不是一回事。
         self._advance_offensive(player)
+        # 0.14.3：前线跟随——线是用户画的，这里只负责"战线推上去之后
+        # 把空了的位置补上"，每 FOLLOW_EVERY 秒最多一次。
+        self._follow_fronts(player)
 
     def _advance_offensive(self, player: dict) -> None:
         """进攻线每轮走一格。上一格没打下来就什么都不做（`offensive` 自己判）。"""
@@ -188,6 +191,28 @@ class FrontWatch:
                 self._log(f"进攻线走不动了（{why}）：{r.get('note', '')[:80]}")
         else:
             self._line_stuck = ""
+
+    FOLLOW_EVERY = 150.0
+
+    def _follow_fronts(self, player: dict) -> None:
+        """按已登记的前线跟着战线走：重算边境 → 只补真正空着的省。"""
+        try:
+            cmd = self._plugin._commander()
+            st = cmd._read_state() or {}
+            fo = ((st.get("plan") or {}).get("follow")) or {}
+            if not fo:
+                return
+            if time.time() - float(fo.get("at") or 0) < self.FOLLOW_EVERY:
+                return
+            from . import fronts as _fronts
+            r = _fronts.draw(cmd, int(player["addr"]), str(fo.get("target") or ""),
+                             int(fo.get("front") or 0), 0,
+                             str(player.get("short") or ""))
+            if r.get("sent"):
+                self._log(f"前线跟随：{r['target']} 补 {r['sent']} 个师"
+                          f"（缺 {len(r.get('uncovered') or [])} 处）")
+        except Exception as exc:  # noqa: BLE001 跟随失败不能拖垮哨兵
+            self._log(f"前线跟随跳过：{type(exc).__name__}: {exc}")
 
     def _command_loop(self, snap: dict, live: livegame.LiveGame,
                       player: dict) -> None:
@@ -244,6 +269,8 @@ class FrontWatch:
                 parts.append(f"{r['arrived']} 个到了")
             if r["moving"]:
                 parts.append(f"{r['moving']} 个还在路上")
+            if r.get("stayed"):
+                parts.append(f"{r['stayed']} 个一步没动（令没被接走）")
             if r["elsewhere"]:
                 parts.append(f"{r['elsewhere']} 个被调去别处")
             if r["gone"]:

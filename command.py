@@ -31,6 +31,12 @@ __all__ = ["CommandError", "Commander", "ARMY_ALIASES"]
 # 集团军名字的宽松匹配：用户说「第9集团军」「9军」「第九集团军」都要认
 ARMY_ALIASES = ("集团军", "军")
 
+# 一句「进攻」最多推几个省 / 最多磨多少秒。两个都是**护栏不是参数**：
+# 目的地越多，`move_many` 要逐省算路线，十几个目标省能磨掉半分钟，
+# 宿主对一次工具调用的看门狗是 30 秒——超时的话用户看到的是"没反应"。
+MAX_TARGETS_PER_ATTACK = 6
+ATTACK_BUDGET = 18.0
+
 _CN_DIGITS = {"零": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
               "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 _CN_ORD = str.maketrans({"〇": "0", "一": "1", "二": "2", "三": "3", "四": "4",
@@ -242,6 +248,47 @@ class Commander:
             return table
         return {}
 
+    def groups(self) -> dict[str, dict]:
+        """集团军群名 → {ids:[师id], count, armies:[集团军名]}。
+
+        0.16 修：以前只有 armies()，"第1集团军群"会被 find_army 按编号
+        匹配落到"第1集团军"（13 个师），75 个师永远凑不齐（真机踩到）。
+        """
+        raw: dict = {}
+        cache_file = self._dir / "cache" / "state_cache.json"
+        if not cache_file.is_file():
+            cache_file = self._dir / "state_cache.json"
+        try:
+            raw = json.loads(cache_file.read_text(encoding="utf-8")).get("oob") or {}
+        except Exception:  # noqa: BLE001
+            return {}
+        if not raw.get("ok"):
+            return {}
+        out: dict[str, dict] = {}
+        for g in raw.get("army_groups") or []:
+            ids: list[int] = []
+            names: list[str] = []
+            for a in g.get("armies") or []:
+                ids += [int(d["id"]) for d in (a.get("divisions") or [])
+                        if d.get("id")]
+                names.append(str(a.get("name") or ""))
+            if ids:
+                out[str(g.get("name") or "集团军群")] = {
+                    "ids": ids, "count": len(ids), "armies": names}
+        return out
+
+    def find_group(self, text: str) -> tuple[str, dict] | None:
+        """按用户说法找集团军群（先精确、再唯一包含）。"""
+        table = self.groups()
+        want = _norm(text)
+        for name, info in table.items():
+            if _norm(name) == want:
+                return name, info
+        hits = [(n, i) for n, i in table.items() if want and want in _norm(n)]
+        if len(hits) == 1:
+            return hits[0]
+        return None
+
     def find_army(self, text: str) -> tuple[str, dict] | None:
         """按用户说法找集团军。先精确，再按编号唯一匹配；多个候选返回 None。"""
         table = self.armies()
@@ -288,7 +335,13 @@ class Commander:
             self._log(f"指挥状态写不进去：{exc}")
 
     def state(self) -> dict:
-        """当前指挥权。换了局（pid/base 变了）自动作废。"""
+        """当前指挥权。换了局（pid/base 变了）自动作废。
+
+        作废的只是**部队地址**（旧进程的内存地址毫无意义），「上次接管的
+        是哪支军队」这个**名字**跟着存档走，不作废——留在 `last_claim` 里，
+        给 `reclaim()` 用：用户重开游戏后说「画前线」「进攻」，
+        不该被反问一遍「把哪个集团军交给我」。
+        """
         st = self._read_state()
         if not st:
             return {}
@@ -296,8 +349,31 @@ class Commander:
             pid, base = int(st.get("pid") or 0), int(st.get("base") or 0)
             ag = self._live.connect()
             try:
-                if ag.pid != pid or ag.base != base:
+                # 0.15.4：换局戳——pid/base 变了算换局；同一进程里换了存档
+                # （局唯一 ID 变）也算换局。换局时部队地址全废；「上次接管
+                # 名」只在**同一局**才留（0.13.1 的便利只对同一局成立），
+                # 换了局连它一起清——用户预期：进新游戏账本就是空的。
+                changed = (ag.pid != pid or ag.base != base)
+                cur_seed = 0
+                try:
+                    gs = ag.q(ag.base + 0x2ED6878)
+                    cur_seed = ag.q(gs + 0x798) if gs else 0
+                except Exception:  # noqa: BLE001
+                    cur_seed = 0
+                old_seed = int(st.get("seed") or 0)
+                seed_changed = (bool(old_seed) and bool(cur_seed)
+                                and old_seed != cur_seed)
+                if "seed" not in st and (st.get("ids") or st.get("last_claim")):
+                    # 0.15.4 迁移：旧格式账本（没有换局戳的）一律视为过期——
+                    # 用户明确反馈「进新游戏接管表不该有 75 个师」。清一次，
+                    # 之后 claim() 写的新账本都带戳。
                     self._write_state({})
+                    return {}
+                if changed or seed_changed:
+                    keep = ({"last_claim": st["last_claim"]}
+                            if st.get("last_claim") and not seed_changed
+                            else {})
+                    self._write_state(keep)
                     return {}
             finally:
                 ag.close()
@@ -307,7 +383,7 @@ class Commander:
 
     def claim(self, army_name: str, player_addr: int) -> dict:
         """接管一个集团军。返回接管到的师（含现在位置）。"""
-        found = self.find_army(army_name)
+        found = self.find_group(army_name) or self.find_army(army_name)
         if found is None:
             raise CommandError(
                 "no_army",
@@ -327,8 +403,14 @@ class Commander:
             )
         ag = self._live.connect()
         try:
+            try:
+                gs = ag.q(ag.base + 0x2ED6878)
+                cur_seed = ag.q(gs + 0x798) if gs else 0
+            except Exception:  # noqa: BLE001
+                cur_seed = 0
             st = {
                 "pid": ag.pid, "base": ag.base,
+                "seed": cur_seed,
                 "army": name, "army_id": info.get("army_id"),
                 "ids": [u["uid"] for u in units],
                 "named_count": len(ids),
@@ -336,11 +418,37 @@ class Commander:
                 # 接管那一刻的位置：交回时用得上，也用来做冲突检测的基线
                 "origin": {str(u["uid"]): int(u["prov"]) for u in units},
                 "plan": {"front": [], "targets": [], "holds": []},
+                # 名字跟着存档走：换局作废地址时留着它，reclaim() 靠它自动认领
+                "last_claim": {"army": name, "at": time.time()},
             }
         finally:
             ag.close()
         self._write_state(st)
         return {"army": name, "units": units, "state": st}
+
+    def reclaim(self, player_addr: int) -> dict | None:
+        """换局后自动重新认领上次接管的集团军。
+
+        换局（pid/base 变）时部队地址必须作废，但「上次接管的是哪支军队」
+        这个**名字**跟着存档走，不作废。用户重开游戏后说「画前线」「进攻」，
+        如果还得先答一遍「把哪个集团军交给我」，他那句令就断了——
+        所以这里拿 `last_claim` 自动认领一次。认不上（换了存档、换了国家、
+        名册还没解析出来）就返回 None，让上层照旧反问，**绝不硬猜**。
+        """
+        last = (self._read_state().get("last_claim") or {})
+        name = str(last.get("army") or "")
+        if not name:
+            return None
+        try:
+            res = self.claim(name, player_addr)
+        except CommandError as exc:
+            self._log(f"自动重新认领失败（{name}）：{exc}")
+            return None
+        except Exception as exc:  # noqa: BLE001 认领失败不能炸整条令
+            self._log(f"自动重新认领异常（{name}）：{type(exc).__name__}: {exc}")
+            return None
+        self._log(f"自动重新认领：{name}（{len(res.get('units') or [])} 个师）")
+        return res
 
     def plan_state(self, player_addr: int) -> dict:
         """读接管部队的**集团军作战计划状态**（纯只读）。
@@ -440,6 +548,19 @@ class Commander:
         if not ids:
             raise CommandError("not_claimed", "接管状态里没有师，重新接管一次。")
         units = self._live.units_by_id(player_addr, ids)
+        if not units:
+            # 名单一个都对不上：多半是换了存档/换了国家（uid 是存档级的，
+            # 同一份存档重开游戏它们仍然有效，所以那种情况走不到这里），
+            # 但部队还没读出来时也会是空——话要两说，不能咬死"换档了"。
+            # 必须报 not_claimed 让上层走 reclaim 自动认领（认领是按当前
+            # 存档名册重新解析的，名单错它自然认不上），**不能**静默
+            # 返回空——静默空的下场是「进攻」得到一句"周围没有别人家的
+            # 师"，用户以为部队蒸发了（0.13.1 真机模拟换存档踩到）。
+            raise CommandError(
+                "not_claimed",
+                f"接管名单上的 {len(ids)} 个师这局一个都对不上了——"
+                "八成是换了存档（部队还没读出来也会这样）。",
+                "重新接管一次。")
         age, dist = self._live.peek_dist(max_age=300)
         if not dist:
             # 0.9.16：分布表冷的时候现扫一次兜底。不这么做的话，玩家问
@@ -455,6 +576,24 @@ class Commander:
         rows = self._live.peek_named(max_age=900)
         addr_short = {int(r["addr"]): str(r["short"])
                       for r in rows if r.get("addr") and r.get("short")}
+        # 名字表是 900 秒 TTL 的全服扫描，冷的时候只能报「国家@0x27878a120f0」。
+        # 接邻的外国就两三个，按地址直接读几十毫秒——用户要听见"波兰"，
+        # 不是一串十六进制。只在有分布表时补，且最多补 12 个（别为了一次
+        # 简报把全服的兵都读一遍名字）。
+        if dist:
+            unknown: dict[int, int] = {}
+            for slot in dist.values():
+                for a, c in (slot or {}).items():
+                    a = int(a)
+                    if a not in addr_short:
+                        unknown[a] = unknown.get(a, 0) + int(c or 0)
+            if unknown:
+                take = [a for a, _n in sorted(unknown.items(),
+                                              key=lambda kv: -kv[1])[:12]]
+                try:
+                    addr_short.update(self._live.short_of_addrs(take))
+                except Exception as exc:  # noqa: BLE001 读不到就继续用地址兜底
+                    self._log(f"国名补读失败（{type(exc).__name__}: {exc}）")
         return {
             "state": st, "units": units, "dist": dist,
             "addr_short": addr_short, "dist_age": age,
@@ -659,7 +798,8 @@ class Commander:
         for rec in issued:
             dst = int(rec["dst"])
             addrs = [int(a) for a in rec.get("addrs") or []]
-            arrived = moving = elsewhere = gone = 0
+            org = {int(k): int(v) for k, v in (rec.get("origin") or {}).items()}
+            arrived = moving = elsewhere = gone = stayed = 0
             where: dict[int, int] = {}
             for a in addrs:
                 u = by_addr.get(a)
@@ -668,10 +808,13 @@ class Commander:
                     continue
                 p = int(u["prov"])
                 t = int(u["target"] or 0)
+                route = [int(x) for x in (u.get("path") or [])]
                 if p == dst:
                     arrived += 1       # 到了
-                elif t == dst:
+                elif t == dst or (route and route[-1] == dst):
                     moving += 1        # 还在路上
+                elif org and p == org.get(a):
+                    stayed += 1        # 一步没动：引擎根本没接这条令
                 else:
                     elsewhere += 1     # 被调走了（玩家手动 / 被别的令顶掉）
                     where[p] = where.get(p, 0) + 1
@@ -683,6 +826,7 @@ class Commander:
                 "ago": max(0.0, now - at) if at else 0.0,
                 "arrived": arrived,
                 "moving": moving,
+                "stayed": stayed,
                 "elsewhere": elsewhere,
                 "gone": gone,
                 "where": dict(sorted(where.items())),
@@ -698,6 +842,84 @@ class Commander:
     def pick_units(self, spec: str, units: list[dict]) -> dict:
         """把她写的「哪几个师」解析成名单里的师。见 `pick_from`。"""
         return pick_from(spec, units, self.unit_names())
+
+    # ── 接管表（可编辑名单，0.14.1）───────────────
+    # 用户的原话：「接管表是之前做的，你现在改成接管表让她可以自己改，
+    # 根据我所说往里面添加部队」。所以接管不再绑定"某个集团军"，而是一份
+    # 可增删的师名单：说「把第3装甲师加进来」就加，说「把第5师移出去」就移。
+
+    def roster(self) -> dict:
+        st = self._read_state()
+        return {"army": st.get("army") or "接管表",
+                "ids": [int(i) for i in st.get("ids") or []]}
+
+    def roster_add(self, player_addr: int, spec: str) -> dict:
+        """按番号/兵种/地名往接管表里加师（全师表里找，认不出就如实拒）。"""
+        spec = (spec or "").strip()
+        if not spec:
+            raise CommandError("bad_input", "加哪几个师？说番号、兵种或地名。")
+        all_units = self._live.units(player_addr)
+        picked = self.pick_units(spec, all_units)
+        if not picked["units"]:
+            raise CommandError("no_such_unit",
+                               f"「{spec}」一个师都没认出来。",
+                               "写番号（第3装甲师）、兵种（装甲/山地）或地名。")
+        st = self._read_state()
+        if not st:
+            ag = self._live.connect()
+            try:
+                st = {"pid": ag.pid, "base": ag.base, "army": "接管表",
+                      "origin": {}, "plan": {}, "since": time.time()}
+            finally:
+                ag.close()
+        ids = {int(i) for i in st.get("ids") or []}
+        new = [u for u in picked["units"] if int(u["uid"]) not in ids]
+        ids |= {int(u["uid"]) for u in new}
+        st.update({"ids": sorted(ids), "named_count": len(ids),
+                   "army": st.get("army") or "接管表"})
+        self._write_state(st)
+        return {"added": len(new), "total": len(ids), "units": new}
+
+    def roster_add_army(self, army_name: str, player_addr: int) -> dict:
+        """按**集团军/集团军群名**把整支名册并进接管表（不覆盖已有的）。"""
+        found = self.find_group(army_name) or self.find_army(army_name)
+        if found is None:
+            raise CommandError("no_army", f"没找到「{army_name}」这个集团军。",
+                               "候选：" + "、".join(self.candidates() or [])[:200])
+        name, info = found
+        st = self._read_state()
+        if not st:
+            ag = self._live.connect()
+            try:
+                st = {"pid": ag.pid, "base": ag.base, "army": "接管表",
+                      "origin": {}, "plan": {}, "since": time.time()}
+            finally:
+                ag.close()
+        ids = {int(i) for i in st.get("ids") or []}
+        before = len(ids)
+        ids |= {int(i) for i in info["ids"]}
+        st.update({"ids": sorted(ids), "named_count": len(ids),
+                   "army": st.get("army") or "接管表"})
+        self._write_state(st)
+        return {"added": len(ids) - before, "total": len(ids), "army": name}
+
+    def roster_remove(self, spec: str) -> dict:
+        st = self._read_state()
+        ids = [int(i) for i in st.get("ids") or []]
+        if not ids:
+            raise CommandError("not_claimed", "接管表是空的，没什么可移出的。")
+        spec = (spec or "").strip()
+        if not spec:
+            raise CommandError("bad_input", "移出哪几个师？说番号/兵种/uid。")
+        picked = self.pick_units(spec, [{"uid": i, "addr": 0, "prov": 0}
+                                        for i in ids])
+        gone = {int(u["uid"]) for u in picked["units"]}
+        if not gone:
+            raise CommandError("no_such_unit", f"接管表里没有「{spec}」。")
+        keep = [i for i in ids if i not in gone]
+        st.update({"ids": keep, "named_count": len(keep)})
+        self._write_state(st)
+        return {"removed": len(gone), "total": len(keep)}
 
     def hold(self, player_addr: int, line_provs: list[int],
              max_units: int = 3, dry_run: bool = True,
@@ -752,6 +974,501 @@ class Commander:
             return {"provs": [], "why": "map_cold"}
         finally:
             ag.close()
+
+    # ── 「画前线」「进攻」这两个口令（0.13.0）────────────
+
+    def _ally_names(self) -> set[str]:
+        """盟国短名。优先用存档里的阵营名单，读不到就用空的。"""
+        try:
+            return set(self._live._friendly_names())
+        except Exception:  # noqa: BLE001 友邦读不到只是少一层过滤，不该拦住动作
+            return set()
+
+    def contact(self, player_addr: int, player_short: str = "") -> dict:
+        """**接邻关系**：我的师站在哪些省、那些省挨着哪些别人家的师。
+
+        为什么不用 `front()`：那条路要先认出"交战国"，而交战国是从**正在
+        打的陆战**里反推的（warscope）。战线一安静——比如刚读档、还没开打、
+        或者刚推进完在整补——它就一个敌人也认不出来，于是「画前线」得到
+        "还没认出跟谁在打"、「进攻」得到"往哪推你自己定"。用户要的是
+        一声令下就动，不能卡在"没人开火所以不知道敌人是谁"上。
+
+        这里换一个**不需要交战国**的判据：**别人家的师站在我旁边的省里**。
+        挨着外国部队的地方就是要摆兵的地方，跟有没有交火无关；是不是
+        盟友另外标出来（存档里的阵营名单），标成盟友的不当进攻目标。
+
+        返回：
+            units       接管的师（含 prov / addr / uid）
+            mine_provs  {省: 我在这个省几个师}
+            front_provs 接邻外国部队的**我方**省（这就是"前线"）
+            targets     [{"prov","from","who","enemy","ally"}]  外国省
+            dist_ok     分布表在不在（不在就没法算，别硬猜）
+            reason      算不出来时的一句话原因
+        """
+        obs = self.observe(player_addr, player_short)
+        units, dist, adj = obs["units"], obs["dist"], obs["adj"]
+        addr_short = dict(obs["addr_short"])
+        army = obs["state"].get("army")
+
+        if not dist:
+            # 冷启动（刚重载、刚开游戏）时分布表是空的。这一句是用户亲口
+            # 下的令，值得等那一次全服扫描——不然它永远等不到：工具一调，
+            # `units_by_prov` 的"让位"检查就让扫描收手，于是每次问都是空的。
+            try:
+                dist = self._live.units_by_prov(ttl=120, force=True)
+            except Exception as exc:  # noqa: BLE001 扫不动就照实说没数据
+                self._log(f"接邻关系现扫失败（{type(exc).__name__}: {exc}）")
+                dist = {}
+        if not dist:
+            return {"units": units, "mine_provs": {}, "front_provs": [],
+                    "targets": [], "dist_ok": False, "army": army,
+                    "reason": "全服部队分布表这会儿是空的（后台正在重扫），"
+                              "十几秒后再说一次。"}
+
+        mine_all = {int(player_addr)}
+        mine_all |= {int(a) for a, s in addr_short.items()
+                     if player_short and s == player_short}
+
+        # 名字表冷的时候只能报「国家@0x…」。接邻的外国就两三个，按地址
+        # 直接读比扫全服便宜得多——用户要能听见"波兰"，不是一串十六进制。
+        no_name = {int(a) for slot in dist.values() for a in slot
+                   if int(a) not in addr_short and int(a) not in mine_all}
+        if no_name:
+            try:
+                addr_short.update(self._live.short_of_addrs(sorted(no_name)))
+            except Exception as exc:  # noqa: BLE001 读不到就继续用地址兜底
+                self._log(f"接邻国名补读失败（{type(exc).__name__}: {exc}）")
+
+        enemies = {str(x) for x in (self._live.enemy_names() or ()) if x}
+        allies = self._ally_names()
+
+        pos: dict[int, int] = {}
+        for u in units:
+            p = int(u["prov"])
+            pos[p] = pos.get(p, 0) + 1
+        my_provs = set(pos)
+
+        front: set[int] = set()
+        targets: dict[int, dict] = {}
+        for p in my_provs:
+            for nb in adj.get(p) or ():
+                nb = int(nb)
+                if nb in my_provs:          # 自己家的省，不是接邻
+                    continue
+                slot = dist.get(nb) or {}
+                foreign = {int(a): int(c) for a, c in slot.items()
+                           if int(a) not in mine_all and int(c) > 0}
+                if not foreign:
+                    continue
+                front.add(p)
+                row = targets.setdefault(nb, {"prov": nb, "from": [],
+                                              "who": {}, "enemy": False,
+                                              "ally": False})
+                if p not in row["from"]:
+                    row["from"].append(p)
+                for a, c in foreign.items():
+                    nm = addr_short.get(a) or f"国家@{a:#x}"
+                    row["who"][nm] = row["who"].get(nm, 0) + c
+        for nb, row in targets.items():
+            row["from"].sort()
+            names = set(row["who"])
+            row["enemy"] = bool(enemies and names & enemies)
+            row["ally"] = bool(allies and names and names <= allies)
+        return {"units": units, "mine_provs": dict(sorted(pos.items())),
+                "front_provs": sorted(front),
+                "targets": [targets[k] for k in sorted(targets)],
+                "dist_ok": True, "army": army, "reason": "",
+                "enemies_known": sorted(enemies),
+                "allies": sorted(allies)}
+
+    def draw_front(self, player_addr: int, player_short: str = "",
+                   max_units: int = 0, dry_run: bool = False,
+                   only_units: str = "") -> dict:
+        """**画前线**：把接管的部队铺到接邻外国部队的那一条线上。
+
+        "画"这个字落在这里是**摆兵**，不是只报一份清单：玩家在游戏里画一条
+        前线，效果就是这条线上的每个省都有人；这里做的是同一件事，用内存
+        直接下移动令，不碰鼠标、不抢前台。
+
+        哪些省是"线"由 `contact()` 机械算出来（接邻外国部队的我方省），
+        每省摆几个按引擎规则（`_fill` / `_quotas`）。
+        """
+        c = self.contact(player_addr, player_short)
+        if not c["dist_ok"]:
+            raise CommandError("no_data", c["reason"],
+                               "过十几秒重试；别在这时候替她编一条线出来。")
+        front = list(c["front_provs"])
+        if not front:
+            raise CommandError(
+                "no_contact",
+                f"{c['army'] or '这支部队'}周围没有别的国家的部队，"
+                f"没有接邻的地方可以画线"
+                f"（它现在在 {len(c['mine_provs'])} 个省里，都不挨着外国兵）。",
+                "让部队先开到边境，或者把接管换成靠前的那支部队。")
+        cap = max(3, min(len(front), 60))
+        if max_units:
+            cap = max(1, min(cap, int(max_units)))
+        r = self.hold(player_addr, front, max_units=cap, dry_run=dry_run,
+                      player_short=player_short, units=only_units)
+        r["front_provs"] = front
+        r["targets"] = c["targets"]
+        return r
+
+    def attack_wide(self, player_addr: int, player_short: str = "",
+                    max_units: int = 0, dry_run: bool = False,
+                    only_units: str = "") -> dict:
+        """**进攻**：接邻的外国省，全线一起压上去。
+
+        和 `advance` 的区别是**目标不用点名**：`advance` 要一格省号，
+        `offensive` 要一个终点；用户喊一句"进攻"时手上没有省号，而
+        "等他先去查省号"这条路，真机上就是连问三遍"要打哪里"。
+        这里把"挨着我们、又不是盟友"的外国省全算一遍，一起下令。
+
+        三条硬规矩（和 `advance` 一致，不另立一套）：
+        1. 只动**接管的师**，本国别处的师一个不碰；
+        2. 每个出发省留 1 个师守家（只剩 1 个的省照派，不然它永远不动）；
+        3. 一个师只接一道令——同一条令不能把它同时派去两个省。
+
+        目的地是不是自己的地盘，由 `_apply` → `move_many` 当场读控制者判定：
+        不是我们的，就是**进攻**，引擎收令但要宣战之后才会真开进去——
+        这一句必须如实带给用户，不然他会以为命令丢了。
+        """
+        st = self._read_state()
+        if not st:
+            return {"active": False}
+        c = self.contact(player_addr, player_short)
+        if not c["dist_ok"]:
+            raise CommandError("no_data", c["reason"],
+                               "过十几秒重试；别在这时候替她编一个目标出来。")
+        if not c["targets"]:
+            raise CommandError(
+                "no_contact",
+                f"{c['army'] or '这支部队'}周围没有别的国家的部队，没有可打的地方。",
+                "先把部队往前开，或者换一支靠前的部队。")
+
+        usable = [t for t in c["targets"] if not t["ally"]]
+        skipped_ally = [t for t in c["targets"] if t["ally"]]
+        if not usable:
+            names = "、".join(sorted({n for t in skipped_ally for n in t["who"]}))
+            raise CommandError(
+                "only_allies",
+                f"接邻的只有盟友（{names}）的部队，那不是能打的地方。",
+                "别对盟友开火；要打先让用户指明目标省。")
+
+        pool = list(c["units"])
+        if (only_units or "").strip():
+            picked = self.pick_units(only_units, pool)
+            if not picked["units"]:
+                raise CommandError(
+                    "no_such_unit",
+                    f"你说的那几个师我一个都没认出来：「{only_units}」。",
+                    "写番号（第3山地师）、兵种（装甲/山地）或 uid 都行。")
+            pool = picked["units"]
+
+        by_prov: dict[int, list[dict]] = {}
+        for u in pool:
+            by_prov.setdefault(int(u["prov"]), []).append(u)
+
+        used: set[int] = set()
+        used_uids: set[int] = set()
+        # 每个出发省「一共能派出几个」：n-1（留 1 个守家）；只有 1 个的省照派，
+        # 否则它永远不动。按省记账，不是按格记账——同一个省挨着两个目标时，
+        # 两边加起来的出兵数不能超过这个额度，不然留的那个守家师会被下一格
+        # 顺手带走（真机就是"每省留 1 个"变成了"每格留 1 个"）。
+        quota: dict[int, int] = {}
+        for p, us in by_prov.items():
+            quota[p] = len(us) - 1 if len(us) > 1 else 1
+        rows: list[dict] = []
+        plan: list[dict] = []
+        # 一句「进攻」最多推几个省：每一格都要单独算一遍路线，十格以上就会
+        # 把宿主的 30 秒看门狗撞穿。先按"我这边的师挨得最多"排，压那些
+        # 真有兵对着的格子；剩下的下一句令接着推（`left_over` 会说出来）。
+        usable.sort(key=lambda t: (-len(t["from"]),
+                                   -sum((t.get("who") or {}).values()),
+                                   int(t["prov"])))
+        for t in usable:
+            if len(rows) >= MAX_TARGETS_PER_ATTACK:
+                break
+            addrs: list[int] = []
+            origin: dict[int, int] = {}
+            for p in t["from"]:
+                if quota.get(p, 0) <= 0:
+                    continue
+                here = [u for u in by_prov.get(p, [])
+                        if int(u["addr"]) not in used]
+                if not here:
+                    continue
+                send = here[:min(len(here), quota[p])]
+                for u in send:
+                    used.add(int(u["addr"]))
+                    used_uids.add(int(u["uid"]))
+                    addrs.append(u["addr"])
+                    origin[int(u["addr"])] = int(u["prov"])
+                quota[p] -= len(send)
+            if not addrs:
+                continue
+            rows.append({"dst": int(t["prov"]), "addrs": addrs,
+                         "origin": origin})
+            plan.append({"prov": int(t["prov"]), "units": len(addrs),
+                         "who": t["who"], "enemy": t["enemy"]})
+            if max_units and len(used) >= int(max_units):
+                break
+
+        n_units = sum(p["units"] for p in plan)
+        out = {"active": True, "army": c["army"], "targets": plan,
+               "units": n_units, "dry_run": dry_run,
+               "skipped_ally": [t["prov"] for t in skipped_ally],
+               "left_over": max(0, len(usable) - len(rows)),
+               "enemies_known": c["enemies_known"], "moved": 0}
+        if not rows:
+            out["note"] = ("接邻的那些省里，我手上没有能动的师"
+                           "（都在别的任务上或者已经派出去了）。")
+            return out
+        if dry_run:
+            out["note"] = (f"试运行：{len(plan)} 个省一起压，出动 {n_units} 个师。")
+            return out
+
+        r = self._apply(player_addr, rows, "全线进攻",
+                        deadline=time.time() + ATTACK_BUDGET)
+        out["moved"] = r["done"]
+        out["failed"] = r["failed"]
+        out["note"] = r["note"]
+        out["deferred"] = r.get("deferred", 0)
+        out["dst_owner"] = r.get("dst_owner") or {}
+        out["dst_ours"] = r.get("dst_ours") or {}
+        if r.get("reasons"):
+            out["reasons"] = r["reasons"]
+
+        # 下完令**回读一次**：引擎到底接了几条。
+        # `move_many` 的 ok 只代表"这一单发下去了"，不代表师真的会动——
+        # 没宣战的时候引擎把令收下、然后什么都不做，真机上看到的就是
+        # "说下令成功、部队一动不动"。这里等一拍再读 `target` / `path`：
+        # 带着目的地的才算真的接了。宁可多花 0.6 秒，也别给一句假的成功。
+        # `units_by_id` 收的是 **uid**（存档编号 / 内存 uid 是同一套），不是地址
+        carrying = 0
+        try:
+            time.sleep(0.6)
+            again = self._live.units_by_id(player_addr, sorted(used_uids))
+            for u in again:
+                dsts = set()
+                if int(u.get("target") or 0):
+                    dsts.add(int(u["target"]))
+                route = [int(x) for x in (u.get("path") or [])]
+                if route:
+                    dsts.add(route[-1])
+                if dsts & {int(row["dst"]) for row in rows}:
+                    carrying += 1
+        except Exception as exc:  # noqa: BLE001 验不了就如实说没验
+            self._log(f"进攻回读失败（{type(exc).__name__}: {exc}）")
+            out["verified"] = False
+        out["carrying"] = carrying
+        out.setdefault("verified", True)
+        return out
+
+    def encircle(self, player_addr: int, target: str,
+                 player_short: str = "", dry_run: bool = False) -> dict:
+        """**包围 <国名>**：查边境 → 就近摊兵到我方这一侧（0.13.4 重做）。
+
+        0.13.3 的两个真机毛病（用户当场指出来）：
+        1. 目的地是**目标国境内**的省——没宣战师进不去，22 个师领了令全体
+           原地不动；宣了战路径也会斜穿敌国领土；
+        2. 分配按名单顺序轮转，地理上瞎的。
+
+        0.13.4 改两条：
+        - **落点在我方这一侧**：目的地 = 挨着目标国、控制者是我方/友邦的省
+          （`encircle_map` 算位置表）。师站上去就是围住国境线，不进别国。
+        - **就近分配 + 可达性**：每个空闲师 BFS（只走我方/友邦控制省）找
+          最近的空缺口（`_nearest_gap`）；BFS 到不了边境线的师**不动**，
+          如实报够不着。
+
+        摊薄规矩（0.13.5 按用户原话定死，别再改）：
+        1. 已经站在边境线上的师**原地不动**——他们已经在自己的防区里，
+           「包围」＝在边境画了条前线，线上的兵不挪窝；
+        2. 内地的师就近补 1 个到空着的边境位置（谁近谁去，自动填补）；
+        3. 富余师优先加倍到**有敌军驻守**的热点位置（一省至多 +2），
+           再富余原地留着；
+        4. 缺额、够不着的师都**如实报**，不硬凑、不圆场。
+
+        下完令按 **uid** 回读 `units_by_id` 验证引擎真的接了令。
+        """
+        target = (target or "").strip()
+        if not target:
+            raise CommandError("bad_input", "包围哪个国家？说个国名。",
+                               "比如「包围波兰」。")
+        em = self._live.encircle_map(player_addr, target)
+        br = em["br"]
+        if br.get("pending"):
+            raise CommandError("map_pending",
+                               str(br.get("note") or "全服版图这会儿扫不动。"),
+                               "十几秒后再说一次。")
+        if not br.get("ok"):
+            raise CommandError(
+                "no_such_country",
+                str(br.get("note") or f"版图上没有叫「{target}」的国家。"),
+                "先问一句谁跟我们接壤，照着名单再点。")
+        tname = str(br.get("target") or target)
+        positions = dict(em.get("positions") or {})
+        if not br.get("rows") or not positions:
+            raise CommandError(
+                "no_border",
+                str(br.get("note") or f"{tname} 跟我们不接壤。"),
+                "不接壤就围不了，这话得直说，别硬派。")
+        ctrl = em["ctrl"] or {}
+        adj = em["adj"] or {}
+        pass_cids = em["pass_cids"] or set()
+
+        # ② 我方：接管师名单（not_claimed 由上层自动 reclaim 重试）
+        obs = self.observe(player_addr, player_short)
+        units = list(obs["units"])
+        army = obs["state"].get("army")
+        if not units:
+            raise CommandError("no_units", "接管的部队一个师都没读到，派不了。",
+                               "重新接管一次。")
+
+        bset = set(positions)
+        # 语义（0.13.5，用户原话定死）：**「包围 X」＝在跟 X 的边境线上画了
+        # 一条前线**——已经在边境线上的师原地不动（它们已经在自己的那段
+        # 防区里，把他们调去远处的边境就是乱来）；只有内地的师走过去，
+        # 像游戏里那样自动填补空着的防区。
+        # 0.13.4 的"每处留 1 人、堆叠的抽去补缺"被用户否掉：那就是
+        # 「边境上的部队被调去远处边境」的来源。
+        garrison = [u for u in units if int(u["prov"]) in bset]
+        covered = {int(u["prov"]) for u in garrison}
+        gaps = {p for p in bset if p not in covered}
+        hot = {p for p, e in positions.items() if e.get("hot")}
+        free = [u for u in units if int(u["prov"]) not in bset]
+
+        # ③ 就近分配：每个空闲师走到最近的空缺口（只走我方/友邦地盘）
+        assign: dict[int, list[dict]] = {}
+        plan: list[dict] = []
+        used_uids: set[int] = set()
+        missed: list[int] = []
+        filled: set[int] = set()
+        n_base = 0
+        for u in list(free):
+            if len(filled) >= len(gaps):
+                break
+            g, _d = self._nearest_gap(int(u["prov"]), gaps - filled,
+                                      adj, ctrl, pass_cids)
+            if g is None:
+                missed.append(int(u["prov"]))
+                continue            # 这个师够不着边境线，留在原地如实报
+            filled.add(g)
+            assign.setdefault(g, []).append(u)
+            used_uids.add(int(u["uid"]))
+            plan.append({"prov": g, "units": 1, "hot": g in hot})
+            free.remove(u)
+            n_base += 1
+        uncovered = sorted(gaps - filled)
+
+        # ④ 富余师：就近加倍到热点位置（一省至多 +2），再富余原地留着
+        extra_cnt: dict[int, int] = {}
+        n_extra = 0
+        for u in list(free):
+            want = {p for p in hot if extra_cnt.get(p, 0) < 2}
+            if not want:
+                break
+            g, _d = self._nearest_gap(int(u["prov"]), want,
+                                      adj, ctrl, pass_cids)
+            if g is None:
+                missed.append(int(u["prov"]))
+                continue
+            extra_cnt[g] = extra_cnt.get(g, 0) + 1
+            assign.setdefault(g, []).append(u)
+            used_uids.add(int(u["uid"]))
+            free.remove(u)
+            n_extra += 1
+        stayed = len(free)
+        unreachable = sorted(set(missed))
+
+        rows: list[dict] = []
+        for dst, us in assign.items():
+            rows.append({"dst": int(dst),
+                         "addrs": [u["addr"] for u in us],
+                         "origin": {int(u["addr"]): int(u["prov"]) for u in us}})
+        n_sent = sum(len(r["addrs"]) for r in rows)
+        out = {"active": True, "army": army, "target": tname,
+               "positions": len(bset), "covered": len(covered),
+               "garrison": len(garrison), "gaps": len(gaps),
+               "uncovered": uncovered, "unreachable": unreachable,
+               "sent_rows": plan, "units": n_sent,
+               "base": n_base, "extra": n_extra, "stayed": stayed,
+               "dry_run": bool(dry_run), "moved": 0}
+        if not rows:
+            out["note"] = ("边境位置一个个都有接管师站着，不需要再调——"
+                           "或者手上根本没有能动的师。")
+            return out
+        if dry_run:
+            out["note"] = (f"试运行：{len(bset)} 个边境位置，"
+                           f"已驻 {len(covered)} 个，就近派 {n_sent} 个师"
+                           f"（补缺 {n_base}、热点加倍 {n_extra}）"
+                           + (f"，还缺 {len(uncovered)} 个位置没人"
+                              if uncovered else "")
+                           + (f"，{len(unreachable)} 个师够不着"
+                              if unreachable else "") + "。")
+            return out
+
+        # ⑤ 下令 + 回读（与 attack_wide 同一套，别另立标准）
+        r = self._apply(player_addr, rows, "包围",
+                        deadline=time.time() + ATTACK_BUDGET)
+        out["moved"] = r["done"]
+        out["failed"] = r["failed"]
+        out["note"] = r["note"]
+        out["deferred"] = r.get("deferred", 0)
+        out["dst_owner"] = r.get("dst_owner") or {}
+        out["dst_ours"] = r.get("dst_ours") or {}
+        if r.get("reasons"):
+            out["reasons"] = r["reasons"]
+        carrying = 0
+        try:
+            time.sleep(0.6)
+            again = self._live.units_by_id(player_addr, sorted(used_uids))
+            # **别用 target/path[-1]==dst 判定**（0.13.4 真机踩到）：引擎下单
+            # 后把路径压成逐跳的，`target` 很快清零、`path` 只剩下一跳——
+            # 多格移动永远凑不出"带着 dst"。正确的判据与 move_many 相同：
+            # `order != 0 或 path 非空` = 这道令还挂在师身上。
+            for u in again:
+                if int(u.get("order") or 0) or (u.get("path") or []):
+                    carrying += 1
+        except Exception as exc:  # noqa: BLE001 验不了就如实说没验
+            self._log(f"包围回读失败（{type(exc).__name__}: {exc}）")
+            out["verified"] = False
+        out["carrying"] = carrying
+        out.setdefault("verified", True)
+        return out
+
+    @staticmethod
+    def _nearest_gap(start: int, gaps: set[int], adj: dict,
+                     ctrl: dict, pass_cids: set[int]) -> tuple[int | None, int]:
+        """BFS 找最近的空缺口（省号, 距离），**只走我方/友邦控制的省**。
+
+        为什么必须查可达：师走的是陆地邻接，中间隔着非我方地盘就过不去——
+        0.13.3 真机「领了波兰省的令全体原地不动」就是没查这一步。起点本身
+        是缺口时距离 0。找不到（隔着敌国/海）返回 (None, -1)，调用方让这个
+        师原地待着并如实报，**绝不硬派**。
+        """
+        start = int(start)
+        if start in gaps:
+            return start, 0
+        seen = {start}
+        frontier = [start]
+        dist = 1
+        while frontier and dist <= 64:      # 64 步防御上限，正常用不到
+            nxt: list[int] = []
+            for p in frontier:
+                for nb in adj.get(p) or ():
+                    nb = int(nb)
+                    if nb in seen:
+                        continue
+                    if ctrl.get(nb, -1) not in pass_cids:
+                        continue            # 别国的地盘，师走不进去
+                    if nb in gaps:
+                        return nb, dist
+                    seen.add(nb)
+                    nxt.append(nb)
+            frontier = nxt
+            dist += 1
+        return None, -1
 
     def advance(self, player_addr: int, target: int, max_units: int = 0,
                 dry_run: bool = False, player_short: str = "",
@@ -1068,13 +1785,24 @@ class Commander:
                 "note": note}
 
     def _apply(self, player_addr: int, rows: list[dict],
-               what: str) -> dict:
-        """真正下命令。逐省一组，记录下达目标用于下一轮冲突检测。"""
+               what: str, deadline: float = 0.0) -> dict:
+        """真正下命令。逐省一组，记录下达目标用于下一轮冲突检测。
+
+        `deadline` 是**绝对时间**（time.time()）。一格里几百个师、十几个目标省
+        的时候，逐省各算一遍路线能磨掉半分钟，把宿主的看门狗撞穿——超时就
+        收手，剩下的下一句令再推，别让一句"进攻"变成一次超时。
+        """
         done, failed = 0, 0
         issued = []
         reasons: list[str] = []
         unchecked = 0
-        for row in rows:
+        deferred = 0
+        dst_owner: dict[int, str] = {}
+        dst_ours: dict[int, bool] = {}
+        for i, row in enumerate(rows):
+            if deadline and time.time() > deadline:
+                deferred = len(rows) - i
+                break
             dst = int(row["dst"])
             addrs = [int(a) for a in row["addrs"]]
             if not addrs:
@@ -1087,6 +1815,13 @@ class Commander:
                 failed += len(addrs) - ok
                 if any(r.get("checked") is False for r in part):
                     unchecked += 1
+                # 「这一格现在归谁」是判断"打进敌国"和"在自己家挪"的唯一依据。
+                # 以前这个信息在 move_many 里算完就丢了，工具只能说"已下令"，
+                # 用户看到部队不动也不知道是没宣战。
+                if res.get("dst_ours") is not None:
+                    dst_ours[dst] = bool(res.get("dst_ours"))
+                if res.get("dst_owner"):
+                    dst_owner[dst] = str(res["dst_owner"])
                 for r in part:
                     if not r.get("ok") and r.get("error"):
                         msg = str(r["error"])
@@ -1095,7 +1830,11 @@ class Commander:
                 if ok:
                     # at 是复盘用的：下一份简报要能说"上次你让 3 个师去 1889，
                     # 那是 10:12 的事"。没有时间戳就分不清"刚到"和"几天前下的令"。
-                    issued.append({"dst": dst, "addrs": addrs, "at": time.time()})
+                    # origin 记"下这道令的时候它在哪个省"——引擎不接这条令时
+                    # （典型：没宣战，敌国那一格进不去），师会原地不动，
+                    # 没有 origin 就只能报成"被调去别处"，那是错话。
+                    issued.append({"dst": dst, "addrs": addrs, "at": time.time(),
+                                   "origin": dict(row.get("origin") or {})})
             except Exception as exc:  # noqa: BLE001 一单失败不能拖垮整轮
                 failed += len(addrs)
                 self._log(f"{what}：调到 {dst} 失败 {type(exc).__name__}: {exc}")
@@ -1111,6 +1850,8 @@ class Commander:
         self._write_state(st)
 
         note = f"{what}：下达 {done} 个师，失败 {failed} 个"
+        if deferred:
+            note += f"；还有 {deferred} 个省这一轮没轮到（时间不够，下一句接着推）"
         if reasons:
             # 0.9.22：失败原因要浮上来。只报"失败 N 个"等于把
             # "要穿过波兰但你还没宣战"这种可操作的信息吞掉了。
@@ -1119,7 +1860,9 @@ class Commander:
             note += (f"（另有 {unchecked} 处没读到国家归属，路线没做通行权检查——"
                      f"走没走到以游戏里为准）")
         return {"ok": True, "dry_run": False, "done": done, "failed": failed,
-                "reasons": reasons, "rows": issued, "note": note}
+                "reasons": reasons, "rows": issued, "note": note,
+                "deferred": deferred,
+                "dst_owner": dst_owner, "dst_ours": dst_ours}
 
     # ── 摊兵：照引擎的摆法 ────────────────────
 

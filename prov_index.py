@@ -170,7 +170,13 @@ def _read_legacy(root: Path | None) -> dict | None:
 def _from_current_world() -> dict | None:
     """把当前世界资料库转成 ProvIndex 认的结构。
 
-    名字表（省 → 城市名）资料库里还没有，由 load() 从旧索引补。
+    **城市名也从世界里的 `cities.json` 读**（0.12.8 之前不读，只从旧索引补）。
+
+    旧索引 `prov_px.json` 是 1.14.8 原版的地图快照，名字是那个版本的原版地名。
+    存档换成 TFR（The Fire Rises）这种现代 mod 之后，同一个省号在原版叫
+    「奉天」、在 mod 的汉化里叫「沈阳」（11771），可代码一直拿原版名字盖住
+    世界的名字 —— 于是用户读 2020 年的现代存档，面板/AI 报出来的是「奉天」。
+    1.16.9 和 1.14.8 之间省号还有重排（例如 13256），拿旧名字兜底会张冠李戴。
     """
     try:
         from . import atlas as _atlas
@@ -201,9 +207,24 @@ def _from_current_world() -> dict | None:
             continue
     if not px:
         return None
+
+    # 城市名（省 → 大家会说的那个词）：跟坐标必须来自同一个世界。
+    names: dict[str, str] = {}
+    pn = d / "cities.json"
+    if pn.is_file():
+        try:
+            raw_names = json.loads(pn.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw_names = {}
+        for k, v in (raw_names or {}).items():
+            nm = str(v or "").strip()
+            if nm:
+                names[str(k)] = nm
+
     return {
         "px": px,
         "area": area,
+        "names": names,
         "map_w": meta.get("map_w") or 5632,
         "map_h": meta.get("map_h") or 2048,
         "game_version": meta.get("game_version") or "",
@@ -217,8 +238,11 @@ def load(root: Path | None = None) -> ProvIndex | None:
     legacy = _read_legacy(root)
     data = _from_current_world()
     if data is not None:
-        # 名字表暂时还只有旧索引有，补上，别让城市名解析退化
-        if legacy and legacy.get("names"):
+        # 世界里没带城市名（0.12.7 之前建的老世界、或者 mod 根本没汉化）才用
+        # 旧索引的名字兜底。**不能合并**：旧索引是 1.14.8 原版的名字，
+        # 现代 mod 里 11771 叫「沈阳」、原版叫「奉天」，合并就等于把 mod 的
+        # 名字又盖回原版；1.14.8→1.16.9 还有省号重排，凑出来的名字会张冠李戴。
+        if not data.get("names") and legacy and legacy.get("names"):
             data["names"] = legacy["names"]
         wid = data.get("_world") or ""
         if _CACHE["wid"] != wid:

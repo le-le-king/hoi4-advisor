@@ -303,6 +303,89 @@ def parse_country_reply(text: str) -> tuple[str, str] | None:
     return ("name", s)
 
 
+def _parse_frontline(text: str) -> dict | None:
+    """「画前线」「铺前线」「拉一条前线」「把前线摆开」
+
+    为什么单独认这一句：它长得太像 `_parse_defence`（防线/守线），也夹着
+    「前线」两个字——以前这句会掉进对话，模型看见"前线"就去调
+    `hoi4_frontline`（只读，只报交火），用户等半天一条线都不出来。
+
+    这里要的是**动作**：把接管的部队铺到接邻外国部队的那条线上。省号不用
+    用户说，代码自己算（`Commander.draw_front`）。
+    """
+    if "前线" not in text:
+        return None
+    # 「前线怎么样 / 前线在哪 / 看看前线」是在问，不是在下令
+    if any(w in text for w in ("怎么样", "如何", "在哪", "哪里", "有没有",
+                               "多少", "什么情况", "看看", "看一下", "查")):
+        return None
+    verbs = ("画", "铺", "拉", "摆", "布", "布置", "布防", "做")
+    if not any(v in text for v in verbs):
+        return None
+    if any(w in text for w in ("进攻线", "攻击线")):   # 那是 offensive，不是守线
+        return None
+    return {"kind": "front", "args": {},
+            "echo": "画前线：引擎原生画线，部队自动分配上去"}
+
+
+_ENCIRCLE_RE = re.compile(r"合围|包围|围住|围起来|围上去|围剿|围死|围着|围上|封锁")
+
+
+def _parse_encircle(text: str) -> dict | None:
+    """「包围波兰」「合围法国」「把波兰围起来」（0.13.3）
+
+    和「进攻」不一样：包围是**点名**的——用户嘴里一定有个国名。这句话
+    之所以能直接执行，靠的是 0.13.2 的接壤查询（border_report）：国名 →
+    挨着我们疆界的省一个不漏列出来，然后摊兵。识别层只管把国名剥出来，
+    剥不出来就放手交给对话，绝不瞎猜一个国家出来围。
+
+    疑问句先挡掉：「包围有什么用」「怎么包围他」都不是令。
+    """
+    if not _ENCIRCLE_RE.search(text):
+        return None
+    if any(w in text for w in ("怎么样", "如何", "在哪", "哪里", "有没有",
+                               "多少", "什么", "怎么", "为什么", "为什么",
+                               "吗", "能不能", "要不要", "看看", "查查",
+                               "意思", "的话")):
+        return None
+    s = _ENCIRCLE_RE.sub("", text)
+    for w in ("把", "给", "将", "起来", "上去", "着", "掉"):
+        s = s.replace(w, "")
+    s = _strip_tail(_strip_head(s))
+    if not s:
+        return None
+    # 宾语里不该再有部队词或人称——「被包围了」「包围我的部队」都不是点名
+    if any(w in s for w in ("师", "部队", "兵", "军", "我", "你", "他", "它",
+                            "圈", "网")):
+        return None
+    if len(s) > 8 or s.isdigit():
+        return None
+    return {"kind": "encircle", "args": {"target": s},
+            "echo": f"包围：{s}（自动编排前线，师按位置分配）"}
+
+
+def _parse_attack(text: str) -> dict | None:
+    """「进攻」「打过去」「全线压上」「开打」
+
+    0.13.0：以前只认「开始进攻」，而且认出来也只是去调那个**已经关掉**的
+    自动进攻开关。用户真机上喊的是最短的那两个字，所以这里把最常用的几种
+    说法都接上；目标是"接邻的外国省"，不用用户报省号。
+
+    排除项很重要：「进攻线」「打不过」「被打」这些不是这道令。
+    """
+    if any(w in text for w in ("进攻线", "攻击线", "打不过", "被打", "挨打",
+                               "什么时候", "怎么", "为什么", "能不能打")):
+        return None
+    if any(w in text for w in ("停止进攻", "暂停进攻", "别打", "不要打",
+                               "先不打", "停手", "收手")):
+        return None                     # 那是 pause，交给它
+    hit = ("进攻", "打过去", "压上去", "全线压", "全军压", "开打", "打他",
+           "往上推", "推上去", "冲")
+    if any(w in text for w in hit):
+        return {"kind": "attack", "args": {}, "echo": "进攻：接邻的省全线压上去"}
+    return None
+
+
 _CN_NUM = {"零": "0", "一": "1", "二": "2", "两": "2", "三": "3", "四": "4",
            "五": "5", "六": "6", "七": "7", "八": "8", "九": "9"}
 
@@ -379,8 +462,9 @@ def parse(text: str) -> dict | None:
     raw = _clean(text)
     if not raw or len(raw) < 2:
         return None
-    for fn in (_parse_take_command, _parse_auto_attack, _parse_look,
-               _parse_move, _parse_defence, _parse_near):
+    for fn in (_parse_take_command, _parse_auto_attack, _parse_frontline,
+               _parse_attack, _parse_encircle, _parse_look, _parse_move,
+               _parse_defence, _parse_near):
         try:
             got = fn(raw)
         except Exception:  # noqa: BLE001 解析绝不能把语音线程搞死
@@ -405,6 +489,12 @@ if __name__ == "__main__":
         "我今天想吃拉面",
         "把第三师调过去",
         "调兵到柏林",
+        "包围波兰",
+        "合围法国",
+        "把波兰围起来",
+        "包围有什么用",
+        "包围圈在哪",
+        "我被包围了",
     ]
     for s in samples:
         got = parse(s)

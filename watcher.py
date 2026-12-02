@@ -26,6 +26,18 @@ from .save_state import load_state
 
 __all__ = ["SaveWatcher"]
 
+# 落进缓存的头部字段。解析路径和"启动时重判"路径必须用同一套，
+# 否则重判完写回去的 save_head 跟原来结构不同，下一轮又判成"变了"。
+_HEAD_KEYS = (
+    "format", "player", "date", "date_text", "version", "version_num",
+    "ideology", "difficulty", "game_unique_id", "session",
+    "mtime", "size", "age_days",
+)
+
+
+def _head_subset(head: dict) -> dict:
+    return {k: head.get(k) for k in _HEAD_KEYS}
+
 
 class SaveWatcher(threading.Thread):
     """轮询存档目录，变化后解析并落缓存。"""
@@ -101,8 +113,29 @@ class SaveWatcher(threading.Thread):
         cache = read_cache(self._data_dir)
         if save_file and cache_matches_save(cache, save_file):
             meta = cache.get("meta") or {}
-            head = meta.get("save_head") or save_meta.head_meta(save_file)
-            judge = meta.get("save_match") or {}
+            head = save_meta.head_meta(save_file)
+            if not head.get("player"):
+                head = meta.get("save_head") or head
+            # 判定口径会随版本变（0.12.10 起改用游戏日志的开局日期，不再看文件
+            # mtime）。缓存里那份旧判定不能照用，否则重载后她还在说
+            # "我读的可能不是你这一局" —— 用户听到的就是这句。
+            # 重判只读文件头 + 进程信息 + 一行游戏日志，不重解析 22 秒的整份档。
+            judge = save_meta.judge_live(
+                head, game=save_meta.game_process_cached(),
+                live_start=str(paths.get("live_start") or ""),
+            )
+            old_match = (meta.get("save_match") or {}).get("match")
+            label = meta.get("player_name") or head.get("player") or "?"
+            if meta.get("save_head") != _head_subset(head) or old_match != judge.get("match"):
+                meta["save_head"] = _head_subset(head)
+                meta["save_match"] = judge
+                meta["save_banner"] = save_meta.banner(head, judge, label)
+                write_cache(self._data_dir, cache)
+                if old_match != judge.get("match"):
+                    self._log(
+                        f"重新判定存档关系：{old_match or '无'} → {judge.get('match')}"
+                        f"（{'；'.join(judge.get('reasons') or []) or '无冲突'}）"
+                    )
             # 0.9.8 之前的缓存没有 save_head / save_match，0.9.9 之前没有 oob。
             # 认下旧缓存可以马上回答，但必须**重解析一次**把新字段补进去，
             # 否则 _last_ok_key 一设，后面每轮都直接 return，永远停在旧格式
@@ -263,16 +296,10 @@ class SaveWatcher(threading.Thread):
 
             # 头部指纹 + "是不是当前这局"的判定，一起落进缓存。
             # 工具侧只读缓存，不再去查进程、不再碰游戏内存。
-            judge = save_meta.judge_live(head, game=game)
+            judge = save_meta.judge_live(
+                head, game=game, live_start=str(paths.get("live_start") or ""))
             label = meta.get("player_name") or head.get("player") or "?"
-            meta["save_head"] = {
-                k: head.get(k)
-                for k in (
-                    "format", "player", "date", "date_text", "version", "version_num",
-                    "ideology", "difficulty", "game_unique_id", "session",
-                    "mtime", "size", "age_days",
-                )
-            }
+            meta["save_head"] = _head_subset(head)
             meta["save_match"] = judge
             meta["save_banner"] = save_meta.banner(head, judge, label)
 
