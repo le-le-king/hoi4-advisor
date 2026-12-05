@@ -180,6 +180,28 @@ class ReaderSource:
                 out[prov][cid] = out[prov].get(cid, 0) + 1
         return out
 
+    def units_by_prov_addresses(self, max_age: float = 60.0) -> dict[int, dict[int, int]] | None:
+        """省 -> {国家**地址**: 师数}——跟 livegame.units_by_prov 的 DLL 版同一形状，
+        调用方拿国家地址当键比（哨兵、局势简报都这么用）。快照里每个国家带自己的地址。"""
+        u = self.units(max_age)
+        if u is None:
+            return None
+        out: dict[int, dict[int, int]] = {}
+        for c in u["countries"]:
+            try:
+                caddr = int(c.get("addr") or 0)
+            except (TypeError, ValueError):
+                caddr = 0
+            if not caddr:
+                continue
+            for unit in c.get("units") or []:
+                prov = int(unit.get("prov") or 0)
+                if not prov:
+                    continue
+                out.setdefault(prov, {})
+                out[prov][caddr] = out[prov].get(caddr, 0) + 1
+        return out
+
     def status(self) -> dict:
         return {"enabled": self.enabled(), "available": self.available(), "bindir": str(self.bindir()),
                 "outdir": str(self.outdir), "alive": self.alive(),

@@ -1107,8 +1107,20 @@ class LiveGame:
         允许等那一次扫描；扫完缓存就热了，后面的令都是毫秒级。
         """
         if peek_only:
+            rd0 = getattr(self, "reader", None)
+            if rd0 is not None and rd0.enabled():
+                got0 = rd0.units_by_prov_addresses(max_age=max(ttl, 30.0))
+                if got0 is not None:
+                    return got0
             stamp, _pid, _base, cached = self._units_by_prov_cache
             return cached if (cached and time.time() - stamp < ttl) else {}
+        rd = getattr(self, "reader", None)
+        if rd is not None and rd.enabled():
+            # 0.17.1 reader 版：分布表读外部程序的快照，不做 15 秒的全服扫描
+            rd.ensure_running()
+            got = rd.units_by_prov_addresses(max_age=max(ttl, 30.0))
+            if got is not None:
+                return got
         with self._lock:
             ag = self.connect()      # 0.9.14：先连接——换局时 connect 会清缓存，
             try:                     # 再校验 (pid, base)，重开游戏不会吃到上一局的分布
