@@ -1,5 +1,11 @@
 # 钢四参谋 · HOI4 Advisor
 
+## 0.16.15 —— 插件市场整备（2026-12-05）
+
+- 仓库按市场约定改名 `n.e.k.o_plugin_hoi4_advisor`；加入标准的 Verify / Release 工作流、`tests/`、`ruff.toml`、`AGENTS.md`。
+- `plugin.toml` 声明 `[permissions.require]`（环境变量、文件读写、本机网络、起进程）并逐项写明用途。
+- 代码通过市场同款 ruff 检查；在非 Windows 系统 import 不再报错（市场 CI 在 Linux 上跑测试）。
+
 ## 0.16.14 —— 面板版本号读真实值 + 作者名 leleking（2026-12-05）
 
 - 面板标题旁的版本号改为读 plugin.toml 的真实版本（原先写死 v0.13.2）；插件清单作者名改为 leleking。

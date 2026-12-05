@@ -1,3 +1,10 @@
+0.16.15 插件市场整备（2026-12-05）
+
+- 仓库改名 n.e.k.o_plugin_hoi4_advisor；标准 verify/release 工作流、tests/、ruff.toml、AGENTS.md
+- plugin.toml 声明 [permissions.require]（环境变量 / 文件读写 / 本机网络 / 进程）各带 reason
+- ruff（市场同款 0.12.4）全清；非 Windows 上 import 不炸（市场 CI 在 Linux 跑测试）
+- GitHub Actions「Verify N.E.K.O Plugin」四项全绿
+
 0.16.14 面板版本号读真实值 + 作者名 leleking（2026-12-05）
 
 - 面板标题旁版本号改为读 plugin.toml（原写死 v0.13.2）；plugin.author.name 改为 leleking
