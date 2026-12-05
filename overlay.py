@@ -34,14 +34,17 @@ from ctypes import wintypes
 
 __all__ = ["GameOverlay"]
 
-user32 = ctypes.WinDLL("user32", use_last_error=True)
-gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+# 非 Windows（市场 CI 在 Linux 上 import 整个包）没有 WinDLL：留 None，开覆盖层时才报错
+_WinDLL = getattr(ctypes, "WinDLL", None)
+user32 = _WinDLL("user32", use_last_error=True) if _WinDLL else None
+gdi32 = _WinDLL("gdi32", use_last_error=True) if _WinDLL else None
 
 LRESULT = ctypes.c_ssize_t
 WPARAM = ctypes.c_size_t
 LPARAM = ctypes.c_ssize_t
 HANDLE = ctypes.c_void_p
-WNDPROCTYPE = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, ctypes.c_uint, WPARAM, LPARAM)
+WNDPROCTYPE = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(
+    LRESULT, wintypes.HWND, ctypes.c_uint, WPARAM, LPARAM)
 
 
 class PAINTSTRUCT(ctypes.Structure):
@@ -73,44 +76,45 @@ class WNDCLASSW(ctypes.Structure):
 
 # ── 函数签名（不声明的话 64 位下句柄会被截成 32 位，窗口直接创建失败） ──
 
-user32.CreateWindowExW.restype = wintypes.HWND
-user32.CreateWindowExW.argtypes = [
-    wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
-    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    wintypes.HWND, HANDLE, HANDLE, HANDLE,
-]
-user32.DefWindowProcW.restype = LRESULT
-user32.DefWindowProcW.argtypes = [wintypes.HWND, ctypes.c_uint, WPARAM, LPARAM]
-user32.BeginPaint.restype = HANDLE
-user32.BeginPaint.argtypes = [wintypes.HWND, ctypes.POINTER(PAINTSTRUCT)]
-user32.EndPaint.argtypes = [wintypes.HWND, ctypes.POINTER(PAINTSTRUCT)]
-user32.FillRect.argtypes = [HANDLE, ctypes.POINTER(wintypes.RECT), HANDLE]
-user32.DrawTextW.argtypes = [HANDLE, wintypes.LPCWSTR, ctypes.c_int,
-                             ctypes.POINTER(wintypes.RECT), ctypes.c_uint]
-user32.GetDC.restype = HANDLE
-user32.GetDC.argtypes = [wintypes.HWND]
-user32.ReleaseDC.argtypes = [wintypes.HWND, HANDLE]
+if user32 and gdi32:
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, HANDLE, HANDLE, HANDLE,
+    ]
+    user32.DefWindowProcW.restype = LRESULT
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, ctypes.c_uint, WPARAM, LPARAM]
+    user32.BeginPaint.restype = HANDLE
+    user32.BeginPaint.argtypes = [wintypes.HWND, ctypes.POINTER(PAINTSTRUCT)]
+    user32.EndPaint.argtypes = [wintypes.HWND, ctypes.POINTER(PAINTSTRUCT)]
+    user32.FillRect.argtypes = [HANDLE, ctypes.POINTER(wintypes.RECT), HANDLE]
+    user32.DrawTextW.argtypes = [HANDLE, wintypes.LPCWSTR, ctypes.c_int,
+                                 ctypes.POINTER(wintypes.RECT), ctypes.c_uint]
+    user32.GetDC.restype = HANDLE
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.ReleaseDC.argtypes = [wintypes.HWND, HANDLE]
 
-gdi32.CreateCompatibleDC.restype = HANDLE
-gdi32.CreateCompatibleDC.argtypes = [HANDLE]
-gdi32.CreateCompatibleBitmap.restype = HANDLE
-gdi32.CreateCompatibleBitmap.argtypes = [HANDLE, ctypes.c_int, ctypes.c_int]
-gdi32.SelectObject.restype = HANDLE
-gdi32.SelectObject.argtypes = [HANDLE, HANDLE]
-gdi32.DeleteObject.argtypes = [HANDLE]
-gdi32.DeleteDC.argtypes = [HANDLE]
-gdi32.CreateSolidBrush.restype = HANDLE
-gdi32.CreateSolidBrush.argtypes = [wintypes.COLORREF]
-gdi32.CreateFontW.restype = HANDLE
-gdi32.CreateFontW.argtypes = [
-    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
-    wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR,
-]
-gdi32.SetBkMode.argtypes = [HANDLE, ctypes.c_int]
-gdi32.SetTextColor.argtypes = [HANDLE, wintypes.COLORREF]
-gdi32.BitBlt.argtypes = [HANDLE, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                         HANDLE, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
+    gdi32.CreateCompatibleDC.restype = HANDLE
+    gdi32.CreateCompatibleDC.argtypes = [HANDLE]
+    gdi32.CreateCompatibleBitmap.restype = HANDLE
+    gdi32.CreateCompatibleBitmap.argtypes = [HANDLE, ctypes.c_int, ctypes.c_int]
+    gdi32.SelectObject.restype = HANDLE
+    gdi32.SelectObject.argtypes = [HANDLE, HANDLE]
+    gdi32.DeleteObject.argtypes = [HANDLE]
+    gdi32.DeleteDC.argtypes = [HANDLE]
+    gdi32.CreateSolidBrush.restype = HANDLE
+    gdi32.CreateSolidBrush.argtypes = [wintypes.COLORREF]
+    gdi32.CreateFontW.restype = HANDLE
+    gdi32.CreateFontW.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR,
+    ]
+    gdi32.SetBkMode.argtypes = [HANDLE, ctypes.c_int]
+    gdi32.SetTextColor.argtypes = [HANDLE, wintypes.COLORREF]
+    gdi32.BitBlt.argtypes = [HANDLE, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                             HANDLE, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
 
 # ── 常量 ──
 

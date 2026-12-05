@@ -28,8 +28,10 @@ import ctypes.wintypes as wt
 
 __all__ = ["grab", "find_map_rect", "Shot"]
 
-user32 = ctypes.WinDLL("user32", use_last_error=True)
-gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+# 市场 CI 在 Linux 上 import 整个包跑测试：没有 WinDLL 就留 None，真正截图时才会报错
+_WinDLL = getattr(ctypes, "WinDLL", None)
+user32 = _WinDLL("user32", use_last_error=True) if _WinDLL else None
+gdi32 = _WinDLL("gdi32", use_last_error=True) if _WinDLL else None
 
 SRCCOPY = 0x00CC0020
 BI_RGB = 0

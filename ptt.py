@@ -84,14 +84,17 @@ PM_REMOVE = 0x0001
 HOTKEY_ID = 0xB17
 ERROR_HOTKEY_ALREADY_REGISTERED = 1409
 
-_uf = ctypes.WinDLL("user32", use_last_error=True)
-_uf.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
-                             ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
-_uf.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
-_uf.RegisterHotKey.restype = wintypes.BOOL
-_uf.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
-_uf.UnregisterHotKey.restype = wintypes.BOOL
-_uf.GetForegroundWindow.restype = wintypes.HWND
+# 非 Windows（市场 CI 在 Linux 上 import 整个包）没有 WinDLL：留 None，注册热键时才报错
+_WinDLL = getattr(ctypes, "WinDLL", None)
+_uf = _WinDLL("user32", use_last_error=True) if _WinDLL else None
+if _uf:
+    _uf.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+                                 ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
+    _uf.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
+    _uf.RegisterHotKey.restype = wintypes.BOOL
+    _uf.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+    _uf.UnregisterHotKey.restype = wintypes.BOOL
+    _uf.GetForegroundWindow.restype = wintypes.HWND
 
 
 def parse_vk(name: str) -> int:
