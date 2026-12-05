@@ -158,6 +158,8 @@ class PushToTalk(threading.Thread):
             "asr_ms": 0.0, "asr_state": "",
         }
         self._lock = threading.Lock()
+        # 0.17.0：一轮说完的回调 (kind, text, reply, err)，给游戏里的命令窗用
+        self._on_turn = None
 
     # ── 对外 ────────────────────────────────────
 
@@ -561,6 +563,12 @@ class PushToTalk(threading.Thread):
             "peak": peak, "asr_ms": round(asr_ms, 1), "text": text, "reply": reply,
             "kind": kind, "error": err,
         })
+        cb = self._on_turn
+        if cb:
+            try:
+                cb(kind, text, reply, err)
+            except Exception:  # noqa: BLE001 回调出错不影响说话
+                pass
 
     # ── 工具 ────────────────────────────────────
 

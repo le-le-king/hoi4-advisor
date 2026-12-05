@@ -97,6 +97,15 @@ _DEFAULT_CONFIG = {
     "ptt_asr_threads": 2,
     # 插件启动后后台预热模型（加载 216 MB 约 6 秒，别等用户第一次按键才加载）
     "ptt_asr_preload": True,
+    # ── 游戏里的命令窗 / 任务窗（0.17.0）──────────
+    # 两个小浮窗：命令窗（按住 F7 说话，她的回答回到这里）+ 任务窗（她的任务执行中/完成）。
+    # 默认锁着：鼠标事件全部穿到游戏，鼠标挪上去自动隐去；F11 解锁后可拖、可点「锁上」。
+    "hud_enabled": True,
+    "hud_voice": True,            # 命令窗开着就把按住说话也拉起来
+    "hud_lock_key": "F11",        # 锁定/解锁两个窗
+    "hud_tasks_key": "F9",        # 开关任务窗（F12 被 Steam 截图占着）
+    "hud_chat_width": 380,
+    "hud_tasks_width": 330,
     # ── 游戏闸门（0.7.0） ──────────────────────────
     # 游戏进程存在时，让宿主注销全部 Electron 全局快捷键（F2–F8 不再被抢）
     "game_guard_enabled": True,

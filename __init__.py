@@ -55,6 +55,7 @@ from . import frontwatch as frontwatch_mod
 from . import gameguard as gameguard_mod
 from . import hostroute as hostroute_mod
 from . import hotkeys as hotkeys_mod
+from . import hud as hud_mod
 from . import mic as mic_mod
 from . import oob as oob_mod
 
@@ -63,6 +64,7 @@ from . import panel as panel_mod
 from . import places as places_mod
 from . import ptt as ptt_mod
 from . import squads as squads_mod
+from . import taskhub as taskhub_mod
 from . import voiceorder as voiceorder_mod
 from . import warscope as warscope_mod
 from . import zone as zone_mod
@@ -238,6 +240,8 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         # 0.9.4：开局那份**全量**情报（所有交火省 + 全服控制版图）。
         # 宿主 chat 端点不通时，模型仍能用 hoi4_frontline action=context 拉到它。
         self._front_context: dict = {}
+        # 0.17.0：她的任务清单 + 游戏里的命令窗/任务窗（叫她继续进攻也在这里）
+        self._hub: taskhub_mod.TaskHub | None = None
         # 0.9.20：开局总览改成静默留档（不生成、不播报），失败计数没意义了。
 
     # ── 启动 ──────────────────────────────────────
@@ -304,6 +308,10 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         except Exception as exc:  # noqa: BLE001
             logs.write(config.data_dir(), f"按住说话没起来：{type(exc).__name__}: {exc}")
         try:
+            self._ensure_hub()
+        except Exception as exc:  # noqa: BLE001
+            logs.write(config.data_dir(), f"命令窗/任务窗没起来：{type(exc).__name__}: {exc}")
+        try:
             self._ensure_frontwatch()
         except Exception as exc:  # noqa: BLE001
             logs.write(config.data_dir(), f"前线哨兵没起来：{type(exc).__name__}: {exc}")
@@ -321,6 +329,9 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         if self._front_watch is not None:
             self._front_watch.stop()
             self._front_watch = None
+        if self._hub is not None:
+            self._hub.stop()
+            self._hub = None
         if self._ptt is not None:
             self._ptt.stop()
             self._ptt = None
@@ -517,6 +528,57 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                    f"说的话和她的回答都进聊天窗；语音调令 "
                    f"{'开' if cfg.get('ptt_voice_order', True) else '关'}）")
         return self._ptt
+
+    def _ensure_hub(self) -> taskhub_mod.TaskHub | None:
+        """0.17.0：任务清单 + 命令窗 + 任务窗 + 「完成后叫她」。
+
+        命令窗要靠语音输入：浮窗开着就把按住说话也拉起来（不管 ptt_enabled），
+        识别出来的话进宿主聊天窗，她的回答回到命令窗。
+        """
+        cfg = self._cfg or config.load_config()
+        self._cfg = cfg
+        if not cfg.get("hud_enabled", True) or not hud_mod.HUD_AVAILABLE:
+            return None
+        if self._hub is not None:
+            return self._hub
+        data_dir = config.data_dir()
+        hub = taskhub_mod.TaskHub(
+            self, data_dir, log=lambda msg: logs.write(data_dir, msg),
+            lock_key=str(cfg.get("hud_lock_key", "F11")),
+            tasks_key=str(cfg.get("hud_tasks_key", "F9")),
+            chat_width=int(cfg.get("hud_chat_width", 380)),
+            tasks_width=int(cfg.get("hud_tasks_width", 330)))
+        if cfg.get("hud_voice", True) and self._ptt is None:
+            cfg["ptt_enabled"] = True
+            try:
+                self._ensure_ptt(force=True)
+            except Exception as exc:  # noqa: BLE001
+                logs.write(data_dir, f"命令窗的按住说话没起来：{type(exc).__name__}: {exc}")
+        if self._ptt is not None:
+            self._ptt._on_turn = hub.on_turn
+        hub.start()
+        self._hub = hub
+        logs.write(data_dir, "命令窗/任务窗已启动（F11 锁定穿过鼠标，F9 开关任务窗；任务完成会叫她）")
+        return hub
+
+    def _hub_register(self, kind: str, title: str, targets=None, meta: dict | None = None,
+                      detail: str = "") -> None:
+        hub = self._hub
+        if hub is None:
+            return
+        try:
+            hub.register(kind, title, targets=targets, meta=meta, detail=detail)
+        except Exception as exc:  # noqa: BLE001 登记失败不能影响命令本身
+            logs.write(config.data_dir(), f"任务登记失败：{type(exc).__name__}: {exc}")
+
+    def _hub_mark(self, title: str, note: str = "") -> None:
+        hub = self._hub
+        if hub is None:
+            return
+        try:
+            hub.mark(title, note)
+        except Exception as exc:  # noqa: BLE001
+            logs.write(config.data_dir(), f"任务留档失败：{type(exc).__name__}: {exc}")
 
     def _ensure_route(self) -> hostroute_mod.HostRoute:
         """宿主的"游戏路由"客户端（HTTP）。一个插件一个就够，别每轮新建。"""
@@ -2320,6 +2382,9 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                     return {"ok": False,
                             "display": "现在没接管任何部队，先说清楚把哪个集团军交给我。",
                             "hint": "先 claim 一个集团军。"}
+                if res.get("moved"):
+                    self._hub_register("advance", f"推一格 → {lab}（{int(pid)}）", targets=[int(pid)],
+                                       meta={"label": lab, "moved": res.get("moved", 0)})
                 return {"ok": True, "display": res.get("note") or "",
                         "hint": "原样转发。推一格不等于打得下来，别替她下结论。",
                         "meta": {"target": int(pid), "label": lab,
@@ -2351,10 +2416,17 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                     return {"ok": False,
                             "display": "现在没接管任何部队，先说清楚把哪个集团军交给我。",
                             "hint": "先 claim 一个集团军。"}
+                line_obj = res.get("line") or {}
+                if not stop and not res.get("done") and (line_obj.get("pending") or line_obj.get("target")):
+                    pend = [int(p) for p in (line_obj.get("pending") or [])] or [int(line_obj.get("target") or 0)]
+                    pend = [p for p in pend if p]
+                    if pend:
+                        self._hub_register("offensive", f"进攻线 → 省{line_obj.get('target')}", targets=pend,
+                                           meta={"target": line_obj.get("target"), "uids": len(line_obj.get("uids") or [])})
                 return {"ok": True, "display": res.get("note") or "",
                         "hint": ("原样转发。进攻线是**她画的**，代码只负责一格一格执行；"
                                  "推了一格不等于打下来了，别说成已经拿下。"),
-                        "meta": {"line": res.get("line") or {},
+                        "meta": {"line": line_obj,
                                  "stepped": res.get("stepped"),
                                  "waiting": res.get("waiting"),
                                  "done": res.get("done")}}
@@ -2782,6 +2854,12 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                             f"没宣战的话他们只会开到边境。")
                 elif carrying:
                     say += f"{carrying} 个师已经带着目标。"
+                if carrying:
+                    self._hub_register(
+                        "attack", f"全线进攻 · {len(rows)} 省 {res.get('units', 0)} 个师",
+                        targets=[int(t["prov"]) for t in rows],
+                        meta={"units": res.get("units", 0), "carrying": carrying},
+                        detail="；".join(b["prov"] if isinstance(b, dict) else str(b) for b in bits[:4]))
                 return {"ok": True, "say": say,
                         "display": head + ("\n" + body if body else ""),
                         "hint": ("原样转发。**不要说成「已经打下来了」**——"
@@ -4413,6 +4491,9 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             bad = [r for r in res["results"] if not r["ok"]]
             lines.append("")
             lines.append(f"有 {len(bad)} 个师没下成：{bad[0].get('error') or '原因不明'}")
+        if ok_n > 0:
+            self._hub_register("move", f"调兵 {ok_n} 个师 → {to_label}", targets=[to_pid],
+                               meta={"to": int(to_pid), "count": int(ok_n), "from": int(from_pid)})
         return {
             "ok": ok_n > 0,
             "display": "\n".join(lines),
@@ -5879,6 +5960,86 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 return str((tomllib.load(f).get("plugin") or {}).get("version") or "")
         except Exception:  # noqa: BLE001
             return ""
+
+    _trace("3.9c3 命令窗/任务窗 装饰前")
+
+    @plugin_entry(
+        id="panel_hud_status",
+        name="命令窗与任务窗状态",
+        description="给面板用：两个浮窗的状态（锁定/显示）和任务汇总。",
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+    )
+    async def entry_hud_status(self, **_):
+        hub = self._hub
+        return Ok(hub.status() if hub is not None else {"enabled": False})
+
+    @plugin_entry(
+        id="panel_hud_set",
+        name="命令窗设置",
+        description=("给面板用：locked=锁定（鼠标穿过、不抢游戏输入）/解锁（可拖）；"
+                     "tasks_visible=任务窗显示/隐藏。"),
+        input_schema={"type": "object",
+                      "properties": {"locked": {"type": "boolean"},
+                                     "tasks_visible": {"type": "boolean"}},
+                      "additionalProperties": False},
+    )
+    async def entry_hud_set(self, locked=None, tasks_visible=None, **_):
+        hub = self._hub
+        if hub is None:
+            return Ok({"ok": False, "error": "命令窗没开（hud_enabled=false 或不在 Windows 上）"})
+        if locked is not None:
+            await asyncio.to_thread(hub.set_locked, bool(locked))
+        if tasks_visible is not None:
+            await asyncio.to_thread(hub.set_tasks_visible, bool(tasks_visible))
+        out = hub.status()
+        out["ok"] = True
+        return Ok(out)
+
+    @plugin_entry(
+        id="panel_tasks_status",
+        name="她的任务清单",
+        description="给面板用：她下的每道会动部队的命令现在执行中/完成/失败，以及叫过她几次。",
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+    )
+    async def entry_tasks_status(self, **_):
+        hub = self._hub
+        if hub is None:
+            return Ok({"ok": False, "rows": [], "summary": {}, "error": "任务窗没开"})
+        return Ok({"ok": True, "rows": hub.tasks.rows(30), "summary": hub.tasks.summary()})
+
+    @llm_tool(
+        name="hoi4_tasks",
+        description=(
+            "**你的任务清单**：你下过的每道会动部队的命令（进攻/推一格/进攻线/调兵）"
+            "现在执行中还是已完成，目标省拿下几个。参谋部叫你继续时先调它看一眼，"
+            "再决定是继续推进（hoi4_take_command action=attack/advance）还是调整。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "status": {"type": "string",
+                           "description": "只看某一种：running 执行中 / done 完成 / failed 失败；留空看全部最近 10 条。"},
+            },
+        },
+    )
+    async def hoi4_tasks(self, *, status: str = ""):
+        hub = self._hub
+        if hub is None:
+            return {"ok": False, "display": "任务清单没开。", "hint": "原样转发。"}
+        rows = hub.tasks.rows(10, status=(status.strip().lower() or None))
+        s = hub.tasks.summary()
+        if not rows:
+            return {"ok": True, "display": "任务清单是空的：还没有下过会动部队的命令。",
+                    "hint": "原样转发。"}
+        lines = [f"执行中 {s['running']} · 完成 {s['done']}" + (f" · 失败 {s['failed']}" if s["failed"] else "")]
+        for r in rows:
+            mark = {"running": "▶", "done": "✓", "failed": "✗", "stopped": "■"}.get(r["status"], "·")
+            prog = f" {r['progress']}/{r['total']}" if r["total"] > 1 else ""
+            note = f"（{r['note']}）" if r.get("note") else ""
+            lines.append(f"{mark} {r['kind_cn']} {r['title']}{prog}{note} · {r['elapsed']} 秒前")
+        return {"ok": True, "display": "\n".join(lines),
+                "hint": "原样转发。完成 ≠ 下一步已定，下一步由你判断。",
+                "meta": {"rows": rows, "summary": s}}
 
     _trace("3.9c2c readiness 装饰前")
     @plugin_entry(

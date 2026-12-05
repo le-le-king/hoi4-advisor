@@ -77,6 +77,8 @@ class HostRoute:
         self._last_error = ""
         self._turns = 0
         self._session_id = ""
+        self._csrf_token = ""
+        self._csrf_at = 0.0
 
     # ── 基础 ────────────────────────────────────
 
@@ -88,6 +90,27 @@ class HostRoute:
             "route_error": self._last_error,
         }
 
+    def _csrf(self) -> str:
+        """宿主 0.9.1 起 POST 要带 CSRF 令牌（Origin + X-CSRF-Token），否则 403。
+
+        12-05 真机：战况简报连续 7 次「模型没生成判断」，全是 csrf_validation_failed。
+        令牌向 /security/csrf-token 要一次，缓存着用；403 时作废重拿一次。
+        """
+        if self._csrf_token and time.time() - self._csrf_at < 600.0:
+            return self._csrf_token
+        base = nekohost.base_url()
+        if not base:
+            return ""
+        req = urllib.request.Request(base + "/security/csrf-token",
+                                     headers={"Origin": base})
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            got = json.loads(resp.read().decode("utf-8", "replace"))
+        tok = str(got.get("token") or got.get("csrf_token") or "")
+        if tok:
+            self._csrf_token = tok
+            self._csrf_at = time.time()
+        return tok
+
     def _post(self, path: str, body: dict, timeout: float = 20.0) -> dict:
         base = nekohost.base_url()
         if not base:
@@ -95,25 +118,37 @@ class HostRoute:
                              "先开 N.E.K.O. 再打游戏")
         url = base + path
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            url, data=data, method="POST",
-            headers={"Content-Type": "application/json; charset=utf-8"})
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8", "replace")
-        except urllib.error.HTTPError as exc:
-            detail = ""
+        for attempt in (0, 1):
+            headers = {"Content-Type": "application/json; charset=utf-8", "Origin": base}
             try:
-                detail = exc.read().decode("utf-8", "replace")[:200]
-            except Exception:  # noqa: BLE001
-                pass
-            raise RouteError(f"宿主回了 {exc.code}：{detail or exc.reason}",
-                             "看宿主日志；接口可能跟着版本变了") from None
-        except urllib.error.URLError as exc:
-            raise RouteError(f"连不上宿主：{exc.reason}",
-                             "确认 N.E.K.O. 开着、端口没变") from None
-        except Exception as exc:  # noqa: BLE001
-            raise RouteError(f"{type(exc).__name__}: {exc}") from None
+                tok = self._csrf() if attempt == 0 else ""
+                if attempt:
+                    self._csrf_token = ""
+                    tok = self._csrf()
+                if tok:
+                    headers["X-CSRF-Token"] = tok
+            except Exception:  # noqa: BLE001 拿不到令牌就裸发，让宿主来说话
+                tok = ""
+            req = urllib.request.Request(url, data=data, method="POST", headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    raw = resp.read().decode("utf-8", "replace")
+                break
+            except urllib.error.HTTPError as exc:
+                detail = ""
+                try:
+                    detail = exc.read().decode("utf-8", "replace")[:200]
+                except Exception:  # noqa: BLE001
+                    pass
+                if exc.code == 403 and "csrf" in detail and attempt == 0:
+                    continue           # 令牌过期：作废重拿再发一次
+                raise RouteError(f"宿主回了 {exc.code}：{detail or exc.reason}",
+                                 "看宿主日志；接口可能跟着版本变了") from None
+            except urllib.error.URLError as exc:
+                raise RouteError(f"连不上宿主：{exc.reason}",
+                                 "确认 N.E.K.O. 开着、端口没变") from None
+            except Exception as exc:  # noqa: BLE001
+                raise RouteError(f"{type(exc).__name__}: {exc}") from None
         try:
             return json.loads(raw) if raw else {}
         except json.JSONDecodeError:
