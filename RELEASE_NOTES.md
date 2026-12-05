@@ -1,21 +1,22 @@
 0.16.15 插件市场整备（2026-12-05）
 
-- 仓库改名 n.e.k.o_plugin_hoi4_advisor；标准 verify/release 工作流、tests/、ruff.toml、AGENTS.md
-- plugin.toml 声明 [permissions.require]（环境变量 / 文件读写 / 本机网络 / 进程）各带 reason
-- ruff（市场同款 0.12.4）全清；非 Windows 上 import 不炸（市场 CI 在 Linux 跑测试）
-- GitHub Actions「Verify N.E.K.O Plugin」四项全绿
+- 仓库改名 n.e.k.o_plugin_hoi4_advisor；标准 Verify / Release 工作流、tests/、ruff.toml、AGENTS.md
+- plugin.toml 补 [permissions.require]，逐项写明用途
+- ruff 0.12.4 全过；screen/overlay/ptt 不再在 import 时加载 WinDLL，Linux 上能导入
 
-0.16.14 面板版本号读真实值 + 作者名 leleking（2026-12-05）
+0.16.14 面板版本号读实际值（2026-12-05）
 
-- 面板标题旁版本号改为读 plugin.toml（原写死 v0.13.2）；plugin.author.name 改为 leleking
+- 标题旁的版本号原来写死 v0.13.2，现在读 plugin.toml
 
-0.16.13 引擎画线根因修正 + 按阵营查前线 + 启动一条进度条跑到底（2026-12-05）
+0.16.13 画线修正、按阵营查前线、启动清单（2026-12-05）
 
-- 画线：RootCtor 第 7 参归零（非确定性根因）；hoi4_front_geometry 读实例判段；
-  drawfront 带省名单匹配（section_hint）+ 读档后稳定闸
-- 查前线：按阵营算，本国 / 盟友国境分开报；全世界 1642 条前线按甲侧首省归属，去重
-- 面板：启动游戏 7 项清单、每项进度条 + 已完成/一共、启动键跑时变灰；重活后台预热
-- 修复：接壤查询崩溃、版图在工具里拿空、句柄表截断、盟友表类型混用
+- 画线位置飘忽的原因找到了：RootCtor 第 7 个参数是栈上的残留值，Post 前置 0；新增只读工具
+  hoi4_front_geometry 读订单实例判断线画在哪段；drawfront 可带省名单（section_hint）匹配段
+- hoi4_border_sections 的 target 可留空：列我国接壤哪些国家各几段，阵营接壤另算一份；
+  数据来自游戏自己的前线结构，同一条边境的多个对象按省名单去重
+- 面板点「启动游戏」后列出 7 项，每项自己的进度条和「已完成 / 一共多少」；
+  版图和前线归属改成开局后台先算，没算完时工具回「还在算」
+- 修复：接壤查询在版图超过 3 分钟时崩溃、工具里版图读取拿到空、句柄表只扫到 63 号、盟友 id 混入字符串
 0.15.9 编排层 v3：「向波兰画前线」一句话完成——自动识别全部边境段、
 各集团军按师位置就近分配、引擎原生画线+师自动分配。
 
