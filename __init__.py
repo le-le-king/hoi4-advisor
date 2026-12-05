@@ -51,6 +51,8 @@ from . import asr as asr_mod
 from . import battleplan as battleplan_mod
 from . import cache as cache_mod
 from . import command as command_mod
+from . import events as events_mod
+from . import focustree as focustree_mod
 from . import frontwatch as frontwatch_mod
 from . import gameguard as gameguard_mod
 from . import hostroute as hostroute_mod
@@ -242,6 +244,8 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         self._front_context: dict = {}
         # 0.17.0：她的任务清单 + 游戏里的命令窗/任务窗（叫她继续进攻也在这里）
         self._hub: taskhub_mod.TaskHub | None = None
+        # 0.17.2：读事件弹窗（截屏 + OCR）
+        self._events: events_mod.EventWatcher | None = None
         # 0.9.20：开局总览改成静默留档（不生成、不播报），失败计数没意义了。
 
     # ── 启动 ──────────────────────────────────────
@@ -308,6 +312,10 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         except Exception as exc:  # noqa: BLE001
             logs.write(config.data_dir(), f"按住说话没起来：{type(exc).__name__}: {exc}")
         try:
+            self._ensure_events()
+        except Exception as exc:  # noqa: BLE001
+            logs.write(config.data_dir(), f"读事件没起来：{type(exc).__name__}: {exc}")
+        try:
             self._ensure_readers()
         except Exception as exc:  # noqa: BLE001
             logs.write(config.data_dir(), f"reader 版没起来：{type(exc).__name__}: {exc}")
@@ -333,6 +341,9 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         if self._front_watch is not None:
             self._front_watch.stop()
             self._front_watch = None
+        if self._events is not None:
+            self._events.stop()
+            self._events = None
         if self._hub is not None:
             self._hub.stop()
             self._hub = None
@@ -562,6 +573,102 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                     pass
 
         threading.Thread(target=_watch, daemon=True, name="hoi4-reader-watch").start()
+
+    def _ensure_events(self) -> None:
+        """0.17.2：起盯画面的线程（events_watch 开着才盯；关着也建对象，工具照样能查状态）。"""
+        cfg = self._cfg or config.load_config()
+        self._cfg = cfg
+        if self._events is not None:
+            self._events.set_enabled(bool(cfg.get("events_watch", False)))
+            return
+        w = events_mod.EventWatcher(
+            log=lambda msg: logs.write(config.data_dir(), msg),
+            on_popup=self._on_event_popup,
+            interval=float(cfg.get("events_interval", 2.5)),
+            enabled=bool(cfg.get("events_watch", False)))
+        w.hwnd_provider = self._game_hwnd
+        self._events = w
+        w.start()
+        logs.write(config.data_dir(),
+                   f"读事件线程已启动（{'盯着画面' if w._enabled else '没开：events_watch=false'}，"
+                   f"每 {w._interval} 秒一帧）")
+
+    def _game_hwnd(self) -> int:
+        try:
+            return int(self._ui().hwnd() or 0)
+        except Exception:  # noqa: BLE001 桥没连上就没句柄
+            return 0
+
+    def _on_event_popup(self, popup: dict) -> None:
+        """屏幕上冒出一个弹窗：命令窗记一行，叫她来定。"""
+        title = popup.get("title") or ""
+        opts = popup.get("options") or []
+        hub = self._hub
+        if hub is not None:
+            try:
+                hub.sys(f"事件弹窗：{title}" + (f"（选项：{'、'.join(opts)}）" if opts else ""))
+            except Exception:  # noqa: BLE001
+                pass
+        if not (self._cfg or config.load_config()).get("events_notify", True):
+            return
+        threading.Thread(target=self._nudge_event, args=(popup,), daemon=True,
+                         name="hoi4-event-nudge").start()
+
+    def _nudge_event(self, popup: dict) -> None:
+        title = popup.get("title") or ""
+        body = " ".join((popup.get("body") or [])[:3])[:300]
+        opts = "、".join(popup.get("options") or []) or "（没认出选项）"
+        text = (f"【参谋部通报·不是玩家】屏幕上出现了一个弹窗：「{title}」。{body} "
+                f"可选项：{opts}。请你判断选哪个——用 hoi4_events action=pick option=选项文字 去点；"
+                f"拿不准或者关系重大（宣战、换国策方向）就先问玩家。")
+        try:
+            route = self._ensure_route()
+            was_active = bool(route.status().get("route_active"))
+            if route.start():
+                try:
+                    route.push(text)
+                finally:
+                    if not was_active:
+                        try:
+                            route.end()
+                        except Exception:  # noqa: BLE001
+                            pass
+        except Exception as exc:  # noqa: BLE001
+            logs.write(config.data_dir(), f"事件通报没送进去：{type(exc).__name__}: {exc}")
+
+    def _game_dir(self) -> str:
+        """游戏目录：配置里写的 → 启动时记的 → 自动探测的第一个。"""
+        cfg = self._cfg or config.load_config()
+        raw = str(cfg.get("game_dir") or "").strip()
+        if raw and Path(raw).is_dir():
+            return raw
+        try:
+            st = json.loads((config.data_dir() / "startup.json").read_text(encoding="utf-8"))
+            gd = str(st.get("game_dir") or "")
+            if gd and Path(gd).is_dir():
+                return gd
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            for c in config.detect_game_dirs():
+                if Path(c).is_dir():
+                    return str(c)
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
+    def _focus_tree(self) -> focustree_mod.FocusTree:
+        """国策树（0.17.2）：游戏目录 + 简中/英文本地化，结果按文件时间缓存。"""
+        cached = getattr(self, "_focus_tree_cache", None)
+        if cached is not None:
+            return cached
+        ft = focustree_mod.FocusTree(self._game_dir() or None, None, cache_dir=config.data_dir() / "cache")
+        try:
+            ft.load()
+        except Exception as exc:  # noqa: BLE001
+            logs.write(config.data_dir(), f"国策树读取失败：{type(exc).__name__}: {exc}")
+        self._focus_tree_cache = ft
+        return ft
 
     def _ensure_hub(self) -> taskhub_mod.TaskHub | None:
         """0.17.0：任务清单 + 命令窗 + 任务窗 + 「完成后叫她」。
@@ -4715,13 +4822,76 @@ class HoI4AdvisorPlugin(NekoPluginBase):
 
     _trace("3.3 entry_health 注册完成")
 
+    @llm_tool(
+        name="hoi4_events",
+        description=(
+            "**读游戏画面上的弹窗（事件 / 决议 / 提示）并点选项**。"
+            "action=read 看最近一次读到的弹窗：标题、正文、选项；"
+            "pick 点一个选项（option 填选项里的几个字，比如「宣战」）；"
+            "pause / resume 关掉或恢复盯画面。"
+            "弹窗是截图加本地 OCR 读的，偶尔会读错字，拿不准就把原文告诉用户。"
+            "参谋部叫你处理弹窗时先 read，再决定 pick 还是问用户。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "read / pick / pause / resume"},
+                "option": {"type": "string", "description": "pick 时填：选项里的几个字"},
+            },
+            "required": ["action"],
+        },
+    )
+    async def hoi4_events(self, *, action: str = "read", option: str = ""):
+        act = (action or "read").strip().lower()
+        w = self._events
+        if w is None:
+            return {"ok": False, "display": "读事件的线程没起来（插件初始化问题）。", "hint": "原样转发。"}
+        if act in ("pause", "resume", "stop", "start", "开", "关"):
+            on = act in ("resume", "start", "开")
+            w.set_enabled(on)
+            return {"ok": True, "display": f"盯画面{'已恢复' if on else '已暂停'}。", "hint": "原样转发。"}
+        if act == "pick":
+            got = w.pick(option)
+            if not got.get("ok"):
+                return {"ok": False,
+                        "display": f"{got.get('error')}。弹窗里的文字有：{'、'.join(got.get('options') or [])}",
+                        "hint": "让用户说选项原文，或者 read 一下再试。"}
+            try:
+                await asyncio.to_thread(self._ui().click_at, int(got["x"]), int(got["y"]))
+            except Exception as exc:  # noqa: BLE001
+                return self._agent_error(exc)
+            return {"ok": True,
+                    "display": f"点了「{got['text']}」（画面坐标 {got['x']},{got['y']}）。",
+                    "hint": "原样转发。点完屏幕会变，下一帧会确认弹窗没了没有。",
+                    "meta": {"x": got["x"], "y": got["y"]}}
+        lat = await asyncio.to_thread(w.latest)
+        st = w.status()
+        if not lat:
+            return {"ok": True, "display": "还没读到过弹窗。",
+                    "hint": "原样转发。",
+                    "meta": {"watching": st.get("enabled"), "engine": st.get("engine"),
+                             "engine_error": st.get("engine_error"), "stats": st.get("stats")}}
+        age = int(time.time() - float(lat.get("at") or 0))
+        lines = [f"最近一次读到的弹窗（{age} 秒前）：「{lat.get('title')}」"]
+        for b in (lat.get("body") or [])[:4]:
+            lines.append(f"  {b}")
+        if lat.get("options"):
+            lines.append("选项：" + "、".join(lat["options"]))
+        else:
+            lines.append("（没认出选项按钮——可能是提示框，或者选项文字太长）")
+        return {"ok": True, "display": "\n".join(lines),
+                "hint": "原样转发。要选就 hoi4_events action=pick option=选项文字；拿不准问用户。",
+                "meta": {"popup": lat, "watching": st.get("enabled")}}
+
     # ── 国策（国家焦点） ──────────────────────────
 
     @llm_tool(
         name="hoi4_focus",
         description=(
             "看和选《钢铁雄心4》的国家焦点（国策）。"
-            "action=list 列出现在能点的国策和正在研究的那个；now 只看当前进度；"
+            "action=list 列出现在能点的国策（各要多少天、完成后解锁什么）和正在研究的那个；"
+            "now 看当前进度（已多少天/还剩多少天，完成后解锁什么）；"
+            "tree 查一个国策（name 填名字片段）：前置、互斥、要几天、后面接什么；"
             "pick 选一个（name 填序号或名字片段，比如「四年计划」「莱茵兰」）；cancel 取消当前的。"
             "**以玩家身份在国策树里点选，不是控制台作弊**：写进去之后引擎自己推进、"
             "自己完成、自己解锁后续节点，跟你手动点一下一模一样。"
@@ -4730,8 +4900,8 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         parameters={
             "type": "object",
             "properties": {
-                "action": {"type": "string", "description": "list / now / pick / cancel"},
-                "name": {"type": "string", "description": "pick 时填：列表序号或国策名片段"},
+                "action": {"type": "string", "description": "list / now / tree / pick / cancel"},
+                "name": {"type": "string", "description": "pick 填序号或名字片段；tree 填国策名片段"},
                 "country": {"type": "string", "description": "用户明确说自己玩哪国时填国名。平时留空。"},
             },
             "required": ["action"],
@@ -4739,6 +4909,15 @@ class HoI4AdvisorPlugin(NekoPluginBase):
     )
     async def hoi4_focus(self, *, action: str = "list", name: str = "", country: str = ""):
         act = (action or "list").strip().lower()
+        if act == "tree":
+            # 查国策树只看游戏文件，不用连游戏、不用认玩家
+            ft0 = self._focus_tree()
+            info0 = ft0.describe(name)
+            return {"ok": bool(info0.get("found")),
+                    "display": f"{ft0.fmt(info0)}\n（{ft0.source}）" if info0.get("found")
+                    else f"{ft0.fmt(info0)}。把名字说准一点，或者给国策树里的名字。",
+                    "hint": "原样转发。" if info0.get("found") else "让用户把国策名说全一点。",
+                    "meta": {"tree": info0, "source": ft0.source}}
         try:
             player = await self._locate_player(country)
         except livegame.LiveError as exc:
@@ -4775,15 +4954,27 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 ),
             }
 
-        if act == "now":
+        if act in ("now", "tree"):
+            ft = self._focus_tree()
+            if act == "tree":
+                info = ft.describe(name)
+                return {"ok": bool(info.get("found")),
+                        "display": f"{ft.fmt(info)}\n（{ft.source}）" if info.get("found")
+                        else f"{ft.fmt(info)}。把名字说准一点，或者给国策树里的名字。",
+                        "hint": "原样转发。" if info.get("found") else "让用户把国策名说全一点。",
+                        "meta": {"tree": info, "source": ft.source}}
             if not st["current"]:
                 body = f"{who}现在没有在研究的国策。"
             else:
-                body = f"{who}正在研究：{st['current_name'] or '（名字没读到）'}（进度累积 {st['progress']}）"
-                body += "\n进度是引擎里的累积值，不是百分比——游戏内一天涨一点，具体几天完成看国策本身。"
+                info = ft.describe(st["current_name"] or "", int(st["progress"] or 0))
+                body = (f"{who}正在研究：{st['current_name'] or '（名字没读到）'}"
+                        + (f"——{ft.fmt(info)}" if info.get("found")
+                           else f"（进度累积 {st['progress']}，游戏内一天涨一点；国策树里没对上它的天数）"))
             if st.get("notice"):
                 body += "\n\n" + st["notice"]
-            return {"ok": True, "display": body, "hint": "原样转发，别自己换算成百分比。"}
+            return {"ok": True, "display": body, "hint": "原样转发，别自己换算。",
+                    "meta": {"focus": st, "tree": ft.describe(st["current_name"] or "", int(st["progress"] or 0))
+                             if st["current"] else None}}
 
         if act == "pick":
             try:
@@ -4824,12 +5015,21 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             }
 
         # list（默认）
+        ft = self._focus_tree()
         lines = [f"{who}现在能点的国策（{len(st['choices'])} 个）："]
         for it in st["choices"]:
             mark = "   ← 正在研究" if st["current"] and it["addr"] == st["current"] else ""
-            lines.append(f"  [{it['i']}] {it['name'] or '（名字没读到）'}{mark}")
+            info = ft.describe(it["name"] or "")
+            extra = ""
+            if info.get("found"):
+                extra = f"  要 {info['cost_days']} 天"
+                if info.get("unlocks"):
+                    extra += "，之后接：" + "、".join(info["unlocks"][:3]) + ("…" if len(info["unlocks"]) > 3 else "")
+            lines.append(f"  [{it['i']}] {it['name'] or '（名字没读到）'}{extra}{mark}")
         if st["current"] and st["current_name"]:
-            lines.append(f"\n正在研究：{st['current_name']}（进度 {st['progress']}）")
+            info = ft.describe(st["current_name"], int(st["progress"] or 0))
+            tail = f"，还剩 {info['remain_days']} 天" if info.get("found") else ""
+            lines.append(f"\n正在研究：{st['current_name']}（进度 {st['progress']}{tail}）")
         if st.get("notice"):
             lines.append("")
             lines.append(st["notice"])

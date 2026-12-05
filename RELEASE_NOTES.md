@@ -1,3 +1,13 @@
+0.17.2 读国策、读事件（2026-12-05）
+
+- 国策树：从游戏文件 + 本地化读出天数/前置/互斥/后续；hoi4_focus now 报还剩几天和解锁什么，list 每项带天数，新增 tree
+- 读事件弹窗：截屏 + 本地 OCR（rapidocr 随包），冒出大块新文字就读标题/正文/选项，报到命令窗并叫她；hoi4_events read/pick/pause/resume（默认关，events_watch 开）
+- reader_mode：重活读 hoi4-reader 快照，默认关
+
+0.17.1 reader 版接线（2026-12-05）
+
+- reader_mode（默认关）：control_map / our_fronts / _side_front_rows / 就绪第④⑤步 / 任务核对的驻地分布读外部快照，不新鲜自动退回 DLL
+
 0.17.0 命令窗、任务窗、完成后叫她（2026-12-05）
 
 - 修了宿主要 CSRF 令牌之后战况简报一直 403 的问题（进攻打一格就停的真凶之一）

@@ -111,6 +111,12 @@ _DEFAULT_CONFIG = {
     # 快照不新鲜时自动退回 DLL 路径。exe 目录：reader_bin_dir → <数据目录>/reader_bin → <插件目录>/reader_bin
     "reader_mode": False,
     "reader_bin_dir": "",
+    # ── 读事件弹窗（0.17.2）──────────────────────
+    # 每 events_interval 秒截一帧游戏画面，冒出一大块新东西就 OCR 它：标题/正文/选项，
+    # 报到命令窗并叫她（events_notify）。选项由她用 hoi4_events pick 点（PostMessage，不抢前台）。
+    "events_watch": False,
+    "events_notify": True,
+    "events_interval": 2.5,
     # ── 游戏闸门（0.7.0） ──────────────────────────
     # 游戏进程存在时，让宿主注销全部 Electron 全局快捷键（F2–F8 不再被抢）
     "game_guard_enabled": True,

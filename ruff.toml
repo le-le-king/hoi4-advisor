@@ -2,7 +2,7 @@
 # managed-template: plugin-market-actions-v1
 target-version = "py311"
 line-length = 120
-extend-exclude = ["vendor"]
+extend-exclude = ["vendor", "asrlib"]
 respect-gitignore = false
 # Sort imports as Market CI does: the plugin's own modules are third-party there.
 src = []
