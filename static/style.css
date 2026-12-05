@@ -313,3 +313,10 @@ button.primary:disabled { opacity: .5; }
 .donelist li.ck.pending .ck-bar > i { background: #cbd5e1; }
 .ck-cnt { font-size: 11.5px; text-align: right; white-space: nowrap; }
 .ck-detail { grid-column: 2 / 5; font-size: 11.5px; color: #9ca3af; line-height: 1.5; }
+
+/* ── 0.17.2 游戏里的窗：状态 + 三个开关 ── */
+.hudbox { margin: 12px 0 0; padding: 10px 12px; border: 1px solid var(--line, #e5e7eb); border-radius: 10px; background: rgba(99, 102, 241, .05); }
+.hudrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.hudrow b { margin-right: 6px; }
+.hudbox .muted { margin-top: 6px; }
+button.small { padding: 4px 10px; font-size: 12px; }

@@ -209,6 +209,13 @@ def _s(x) -> str:
     return x if isinstance(x, str) else str(x)
 
 
+def _as_bool(x) -> bool:
+    """面板/脚本传参可能是字符串（"false"、"0"），别让 bool("false") 变成 True。"""
+    if isinstance(x, str):
+        return x.strip().lower() in ("1", "true", "yes", "on", "开", "是")
+    return bool(x)
+
+
 @neko_plugin
 class HoI4AdvisorPlugin(NekoPluginBase):
     """钢四参谋。"""
@@ -6277,9 +6284,9 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         if hub is None:
             return Ok({"ok": False, "error": "命令窗没开（hud_enabled=false 或不在 Windows 上）"})
         if locked is not None:
-            await asyncio.to_thread(hub.set_locked, bool(locked))
+            await asyncio.to_thread(hub.set_locked, _as_bool(locked))
         if tasks_visible is not None:
-            await asyncio.to_thread(hub.set_tasks_visible, bool(tasks_visible))
+            await asyncio.to_thread(hub.set_tasks_visible, _as_bool(tasks_visible))
         out = hub.status()
         out["ok"] = True
         return Ok(out)
@@ -6295,6 +6302,32 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         if hub is None:
             return Ok({"ok": False, "rows": [], "summary": {}, "error": "任务窗没开"})
         return Ok({"ok": True, "rows": hub.tasks.rows(30), "summary": hub.tasks.summary()})
+
+    @plugin_entry(
+        id="panel_events_status",
+        name="读事件状态",
+        description="给面板用：盯画面开着没有、OCR 引擎有没有加载、读到几个弹窗。",
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+    )
+    async def entry_events_status(self, **_):
+        w = self._events
+        if w is None:
+            return Ok({"ok": False, "enabled": False, "error": "读事件线程没起来"})
+        return Ok(dict(w.status(), ok=True))
+
+    @plugin_entry(
+        id="panel_events_set",
+        name="读事件开关",
+        description="给面板用：enabled=true 开始盯画面 / false 暂停。",
+        input_schema={"type": "object", "properties": {"enabled": {"type": "boolean"}},
+                      "additionalProperties": False},
+    )
+    async def entry_events_set(self, enabled=None, **_):
+        w = self._events
+        if w is None:
+            return Ok({"ok": False, "error": "读事件线程没起来"})
+        w.set_enabled(_as_bool(enabled))
+        return Ok(dict(w.status(), ok=True))
 
     @llm_tool(
         name="hoi4_tasks",

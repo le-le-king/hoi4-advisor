@@ -1090,6 +1090,46 @@
     renderChecklist(S.startup || {ready: true, steps: []}, rd);
   }
 
+  // ── 游戏里的窗（0.17.2）：命令窗/任务窗锁定、任务窗显示、读事件开关；每 5 秒刷一次状态 ──
+  var HUD = { chat: null, tasks_win: null, tasks: null, events: null };
+  function renderHud() {
+    var el = $('hud-status');
+    if (!el) return;
+    var c = HUD.chat, w = HUD.tasks_win, t = HUD.tasks || {};
+    var parts = [];
+    if (c && c.hwnd) parts.push('命令窗：' + (c.locked ? '锁定（鼠标穿过，F11 解锁）' : '可拖动（F11 锁上）'));
+    else parts.push('命令窗：没开（hud_enabled）');
+    if (w && w.hwnd) parts.push('任务窗：' + (w.visible ? '显示' : '隐藏') + '（F9）');
+    parts.push('任务：执行中 ' + (t.running || 0) + ' · 完成 ' + (t.done || 0) + (t.failed ? ' · 失败 ' + t.failed : ''));
+    if (HUD.events) parts.push('读事件：' + (HUD.events.enabled ? '盯着画面' : '暂停') + '，读到 ' + ((HUD.events.stats || {}).popups || 0) + ' 个弹窗');
+    el.textContent = parts.join(' ｜ ');
+    var bL = $('hud-lock'), bT = $('hud-tasks'), bE = $('hud-events');
+    if (bL) bL.textContent = c && c.locked ? '解锁（可拖动）' : '锁定（鼠标穿过）';
+    if (bT) bT.textContent = w && w.visible ? '隐藏任务窗' : '显示任务窗';
+    if (bE) bE.textContent = HUD.events && HUD.events.enabled ? '暂停读事件' : '开始读事件';
+  }
+  async function loadHud() {
+    try { var hs = await call('panel_hud_status', {}); HUD.chat = hs.chat; HUD.tasks_win = hs.tasks_win; } catch (e) { /* 没开就是没开 */ }
+    try { var ts = await call('panel_tasks_status', {}); HUD.tasks = ts.summary || null; } catch (e) { HUD.tasks = null; }
+    try { HUD.events = await call('panel_events_status', {}); } catch (e) { HUD.events = null; }
+    renderHud();
+  }
+  function bindHud() {
+    var bL = $('hud-lock'), bT = $('hud-tasks'), bE = $('hud-events');
+    if (bL) bL.onclick = async function () {
+      try { var st = await call('panel_hud_status', {}); await call('panel_hud_set', { locked: !(st.chat && st.chat.locked) }); } catch (e) { toast('锁定切换失败：' + e.message); }
+      loadHud();
+    };
+    if (bT) bT.onclick = async function () {
+      try { var st2 = await call('panel_hud_status', {}); await call('panel_hud_set', { tasks_visible: !(st2.tasks_win && st2.tasks_win.visible) }); } catch (e) { toast('任务窗切换失败：' + e.message); }
+      loadHud();
+    };
+    if (bE) bE.onclick = async function () {
+      try { await call('panel_events_set', { enabled: !(HUD.events && HUD.events.enabled) }); } catch (e) { toast('读事件切换失败：' + e.message); }
+      loadHud();
+    };
+  }
+
   async function pollReadinessPhase(maxWaitMs) {
     var t0 = Date.now();
     var last = null;
@@ -1231,6 +1271,7 @@
     }
     window.scrollTo(0, 0);   // 别让 iframe 带着上次的滚动位置进来
     renderWorldGate();
+    bindHud(); loadHud(); setInterval(loadHud, 5000);   // 0.17.2：游戏里的窗
     loadSnapshot(undefined, true).catch(function () {});
     loadSaves();
     try {
