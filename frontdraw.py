@@ -385,6 +385,17 @@ class EngineDraw:
         cache = _OUR_FRONTS_CACHE.get(key)
         if cache and time.time() - cache[0] < ttl:
             return list(cache[1])
+        # 0.17.1 reader 版：前线归属和段数直接读外部程序的快照，不扫句柄表也不读 DLL
+        rd = getattr(self._live, "reader", None)
+        if rd is not None and rd.enabled():
+            rd.ensure_running()
+            rows = rd.fronts(max_age=30.0)
+            if rows is not None:
+                out = [{"id": int(r["id"]), "front": int(r.get("addr") or 0),
+                        "sections": len(r.get("secs") or [])}
+                       for r in rows if int(r.get("owner") or 0) in owners and int(r["id"]) <= max_id]
+                _OUR_FRONTS_CACHE[key] = (time.time(), list(out))
+                return out
         out: list[dict] = []
         if self.handle_entries(ag, FRONT_TYPE):
             for row in self.side_front_scan(ag, owners)["fronts"]:

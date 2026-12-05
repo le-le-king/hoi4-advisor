@@ -308,6 +308,10 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         except Exception as exc:  # noqa: BLE001
             logs.write(config.data_dir(), f"按住说话没起来：{type(exc).__name__}: {exc}")
         try:
+            self._ensure_readers()
+        except Exception as exc:  # noqa: BLE001
+            logs.write(config.data_dir(), f"reader 版没起来：{type(exc).__name__}: {exc}")
+        try:
             self._ensure_hub()
         except Exception as exc:  # noqa: BLE001
             logs.write(config.data_dir(), f"命令窗/任务窗没起来：{type(exc).__name__}: {exc}")
@@ -332,6 +336,8 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         if self._hub is not None:
             self._hub.stop()
             self._hub = None
+        if self._live_svc is not None and self._live_svc.reader is not None:
+            self._live_svc.reader.stop()
         if self._ptt is not None:
             self._ptt.stop()
             self._ptt = None
@@ -528,6 +534,34 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                    f"说的话和她的回答都进聊天窗；语音调令 "
                    f"{'开' if cfg.get('ptt_voice_order', True) else '关'}）")
         return self._ptt
+
+    def _ensure_readers(self) -> None:
+        """0.17.1 reader 版：reader_mode 开着就把三个 exe 拉起来，并每 60 秒看一眼有没有死掉。"""
+        cfg = self._cfg or config.load_config()
+        self._cfg = cfg
+        if not cfg.get("reader_mode", False):
+            return
+        live = self._live()
+        rd = live.reader
+        if not rd.available():
+            logs.write(config.data_dir(),
+                       f"reader 版：数据目录 {rd.bindir()} 下没有 hoi4-provinces.exe，"
+                       "退回 DLL 读取；把 hoi4-reader 的三个 exe 放进 <数据目录>/reader_bin/")
+            return
+        alive = rd.ensure_running(force=True)
+        logs.write(config.data_dir(), f"reader 版已启动：{alive}（快照 {rd.outdir}）")
+
+        def _watch() -> None:
+            import time as _t
+            while True:
+                _t.sleep(60.0)
+                try:
+                    if not all(rd.alive().values()):
+                        rd.ensure_running(force=True)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        threading.Thread(target=_watch, daemon=True, name="hoi4-reader-watch").start()
 
     def _ensure_hub(self) -> taskhub_mod.TaskHub | None:
         """0.17.0：任务清单 + 命令窗 + 任务窗 + 「完成后叫她」。
@@ -3548,8 +3582,24 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         t_scan = time.time()
         fronts = ed.our_fronts(ag, cfg, friendly, prov_ctrl)
         by_front: list[tuple[int, list[dict]]] = []
+        rd = getattr(live, "reader", None)
+        snap_rows = None
+        if rd is not None and rd.enabled():
+            got_rows = rd.fronts(max_age=30.0)
+            if got_rows is not None:
+                snap_rows = {int(r["id"]): r for r in got_rows}
         for row in fronts:
             ents = []
+            if snap_rows is not None and int(row["id"]) in snap_rows:
+                # reader 版：段的省名单/边境对来自快照，不读 DLL
+                for s in snap_rows[int(row["id"])].get("secs") or []:
+                    own = {int(p) for p in (s.get("own") or [])}
+                    pairs = {int(p) for p in (s.get("pairs") or [])}
+                    n_secs += 1
+                    ents.append({"idx": int(s.get("idx") or 0), "sid": int(s.get("sid") or 0),
+                                 "provs_our": own, "provs": own | pairs})
+                by_front.append((int(row["id"]), ents))
+                continue
             # 前线归属已在前线层面判过（side_front_scan），这里不再逐段采样，省 85 条读/段
             for ent in ed._front_scan(ag, cfg, row["front"]):
                 n_secs += 1
@@ -4130,6 +4180,8 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 log=lambda msg: logs.write(config.data_dir(), msg),
                 allow_unknown_build=bool(cfg.get("allow_unknown_build", False)),
             )
+            self._live_svc.reader._get_cfg = lambda: (self._cfg or config.load_config())
+            self._live_svc.reader._plugin_dir = config.plugin_dir()
         return self._live_svc
 
     def _plan(self, country_addr: int) -> battleplan_mod.BattlePlan:
@@ -5876,7 +5928,20 @@ class HoI4AdvisorPlugin(NekoPluginBase):
 
         # ④ 全服版图（冷了或超过 30 分钟就强制重扫；带进度给面板：已读 x / 共 y 省）
         map_done, detail, prog = False, "等游戏连接", None
-        if connected:
+        if connected and (live.reader is not None and live.reader.enabled()):
+            try:
+                live.reader.ensure_running()
+                got = live.reader.control_map(max_age=60.0)
+                if got is not None:
+                    map_done = True
+                    detail = f"{len(got['prov_ctrl'])} 省（reader 快照 {got['age']:.0f} 秒前）"
+                else:
+                    detail = ("reader 快照还没好（hoi4-provinces.exe 没起来或游戏没开）"
+                              if live.reader.alive().get("provinces")
+                              else f"reader 版缺 exe：{live.reader.bindir()}")
+            except Exception as exc:  # noqa: BLE001
+                detail = f"{type(exc).__name__}: {exc}"
+        elif connected:
             try:
                 # 与工具同一口径（max_stale=1800）：版图过期 = 工具会报「还在加载」，
                 # 这里就不能装作已完成（12-05 真机：进度条 100% 但工具说版图没好）
@@ -5902,7 +5967,31 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         #    每条 3 读，1642 条约 12 秒；进度「已看 x / y 条，我方 z 条」给面板。
         #    扫完且我方 ≥1 条才算完成。面板每 2 秒来问，这里只读状态不起重活。
         front_done, detail, prog = False, "等游戏、玩家国家与版图", None
-        if connected and player_done and map_done:
+        if connected and player_done and map_done and live.reader is not None and live.reader.enabled():
+            try:
+                rows = live.reader.fronts(max_age=30.0) or []
+                hint0 = self._player_hint()
+                want0 = hint0.get("name") or hint0.get("tag") or ""
+                loc0 = live.locate_named(want0) if want0 else None
+                addr0 = ((loc0.get("addr") if isinstance(loc0, dict) else loc0) or 0) if loc0 else 0
+                owners0 = {0}
+                if addr0:
+                    ag0 = live.connect()
+                    try:
+                        owners0 = {int(x) for x in (live.friendly_country_ids(ag0, addr0)
+                                                    or {ag0.d(addr0 + 0x18)})}
+                    finally:
+                        ag0.close()
+                ours = [r for r in rows if int(r.get("owner") or 0) in owners0]
+                if ours:
+                    front_done = True
+                    detail = (f"我方前线 {len(ours)} 条、{sum(len(r.get('secs') or []) for r in ours)} 个可画段"
+                              f"（reader 快照）")
+                else:
+                    detail = "reader 快照里还没有我方前线（游戏在读档/前线未生成）"
+            except Exception as exc:  # noqa: BLE001
+                detail = f"{type(exc).__name__}: {exc}"
+        elif connected and player_done and map_done:
             try:
                 fs = self._front_scan_state()
                 p = fs.get("progress") or {}

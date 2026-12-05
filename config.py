@@ -106,6 +106,11 @@ _DEFAULT_CONFIG = {
     "hud_tasks_key": "F9",        # 开关任务窗（F12 被 Steam 截图占着）
     "hud_chat_width": 380,
     "hud_tasks_width": 330,
+    # ── reader 版（0.17.1）────────────────────────
+    # 重活（全服版图、前线归属、部队分布）交给外部 hoi4-reader 的三个 exe，插件只读快照；
+    # 快照不新鲜时自动退回 DLL 路径。exe 目录：reader_bin_dir → <数据目录>/reader_bin → <插件目录>/reader_bin
+    "reader_mode": False,
+    "reader_bin_dir": "",
     # ── 游戏闸门（0.7.0） ──────────────────────────
     # 游戏进程存在时，让宿主注销全部 Electron 全局快捷键（F2–F8 不再被抢）
     "game_guard_enabled": True,

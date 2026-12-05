@@ -165,12 +165,22 @@ class TaskHub:
         prov_units: dict[int, int] = {}
         if need_units and ours:
             try:
-                ubp = live.units_by_prov(peek_only=True) or {}
-                for prov, sides in ubp.items():
-                    n = sum(int(c) for a, c in (sides or {}).items()
-                            if self._addr_country(a) == ours)
-                    if n:
-                        prov_units[int(prov)] = n
+                rd = getattr(live, "reader", None)
+                ubp = (rd.units_by_prov() if rd is not None and rd.enabled() else None)
+                if ubp is None:
+                    # DLL 那边的键是国家地址
+                    ubp = live.units_by_prov(peek_only=True) or {}
+                    for prov, sides in ubp.items():
+                        n = sum(int(c) for a, c in (sides or {}).items()
+                                if self._addr_country(a) == ours)
+                        if n:
+                            prov_units[int(prov)] = n
+                else:
+                    # reader 快照的键是国家序号
+                    for prov, sides in ubp.items():
+                        n = sum(int(c) for cid, c in (sides or {}).items() if int(cid) == ours)
+                        if n:
+                            prov_units[int(prov)] = n
             except Exception as exc:  # noqa: BLE001
                 self._log(f"读驻地分布失败：{type(exc).__name__}: {exc}")
         self.tasks.tick(prov_ctrl or None, ours, prov_units)

@@ -33,6 +33,7 @@ from collections import deque
 from pathlib import Path
 
 from . import nekoagent, warscope
+from . import reader as reader_mod
 
 __all__ = ["LiveError", "LiveGame"]
 
@@ -380,6 +381,8 @@ class LiveGame:
         self._log = log or (lambda msg: None)
         self._allow_unknown_build = allow_unknown_build
         self._assets = Path(__file__).resolve().parent / "assets"
+        # 0.17.1 reader 版：重活交给外部 hoi4-reader 的快照（reader_mode 开着才用）
+        self.reader = reader_mod.ReaderSource(self._data_dir, log=self._log)
         self._sym = json.loads((self._assets / "live_symbols.json").read_text(encoding="utf8"))
         self._adj: dict[int, list[int]] | None = None
         self._adj_wid = ""          # 缓存的是哪个世界的邻接，换世界要重读
@@ -1384,6 +1387,12 @@ class LiveGame:
         """
         empty = {"ok": False, "total": 0, "prov_ctrl": {}, "counts": {},
                  "names": {}, "skipped": 0, "elapsed": 0.0, "error": ""}
+        rd = getattr(self, "reader", None)
+        if rd is not None and rd.enabled():
+            rd.ensure_running()
+            got = rd.control_map(max_age=max(float(max_stale or 0), float(ttl), 60.0))
+            if got is not None:
+                return got
 
         def yield_to_tool(where: str) -> dict:
             """工具在查就主动放弃本轮扫描：不写缓存、不算失败，下一轮再扫。
