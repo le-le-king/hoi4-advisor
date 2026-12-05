@@ -327,7 +327,7 @@ button.primary:disabled { opacity: .5; }
 <div class="shell">
 
   <div class="head">
-    <h1>世界资料库<span id="build-tag" style="font-size:11px;color:#98a2b3;font-weight:400;margin-left:8px">v0.13.2</span>
+    <h1>世界资料库<span id="build-tag" style="font-size:11px;color:#98a2b3;font-weight:400;margin-left:8px">v…</span>
       <span id="ready-badge" class="ready-badge off" title="本局插件数据加载进度：游戏连接 → 存档解析 → 玩家国家 → 全服版图 → 前线结构。全部完成前，猫娘调工具会报「还在加载」。">● 加载中 0%</span>
       <button class="ghost" id="nav-game" style="float:right;font-size:13px">游戏面板</button></h1>
     <p>让她认识你这局游戏的地图：多少省、多少州、都叫什么名字。</p>
@@ -1078,6 +1078,9 @@ button.primary:disabled { opacity: .5; }
     var txt = ok ? '● 就绪，可以用了' : ('● 加载中 ' + pct + '%');
     var badge = $('ready-badge');
     if (badge) { badge.textContent = txt; badge.className = 'ready-badge ' + (ok ? 'ok' : 'off'); }
+    // 0.16.14：标题旁的版本号读真实插件版本（readiness 回传），不再是模板里写死的旧号
+    var bt = $('build-tag');
+    if (bt && rd && rd.version) bt.textContent = 'v' + rd.version;
     var fill = $('ready-fill'), bar = $('ready-bar');
     if (fill) fill.style.width = pct + '%';
     if (bar) bar.title = READY.summary || '';

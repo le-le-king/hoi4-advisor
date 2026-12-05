@@ -1,3 +1,7 @@
+0.16.14 面板版本号读真实值 + 作者名 leleking（2026-12-05）
+
+- 面板标题旁版本号改为读 plugin.toml（原写死 v0.13.2）；plugin.author.name 改为 leleking
+
 0.16.13 引擎画线根因修正 + 按阵营查前线 + 启动一条进度条跑到底（2026-12-05）
 
 - 画线：RootCtor 第 7 参归零（非确定性根因）；hoi4_front_geometry 读实例判段；

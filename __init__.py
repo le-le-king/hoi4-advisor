@@ -5868,11 +5868,22 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         percent = int(round(100.0 * done_n / max(1, len(req))))
         nxt = next((s["label"] for s in req if not s["done"]), "")
         out = {"ready": done_n == len(req), "percent": percent,
+               "version": self._plugin_version(),
                "summary": ("就绪，可以用了" if done_n == len(req)
                            else f"加载中 {percent}%：等「{nxt}」"),
                "steps": steps}
         self._readiness_cache = (now, out)
         return dict(out)
+
+    @staticmethod
+    def _plugin_version() -> str:
+        """插件版本（plugin.toml 的 [plugin].version），给面板标题旁的版本号用。"""
+        try:
+            import tomllib
+            with open(config.plugin_dir() / "plugin.toml", "rb") as f:
+                return str((tomllib.load(f).get("plugin") or {}).get("version") or "")
+        except Exception:  # noqa: BLE001
+            return ""
 
     _trace("3.9c2c readiness 装饰前")
     @plugin_entry(

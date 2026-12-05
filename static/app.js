@@ -451,6 +451,9 @@
     var txt = ok ? '● 就绪，可以用了' : ('● 加载中 ' + pct + '%');
     var badge = $('ready-badge');
     if (badge) { badge.textContent = txt; badge.className = 'ready-badge ' + (ok ? 'ok' : 'off'); }
+    // 0.16.14：标题旁的版本号读真实插件版本（readiness 回传），不再是模板里写死的旧号
+    var bt = $('build-tag');
+    if (bt && rd && rd.version) bt.textContent = 'v' + rd.version;
     var fill = $('ready-fill'), bar = $('ready-bar');
     if (fill) fill.style.width = pct + '%';
     if (bar) bar.title = READY.summary || '';
