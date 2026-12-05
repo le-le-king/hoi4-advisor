@@ -61,13 +61,15 @@ def test_chain_cap_and_timeout(reg, tasks_mod):
     t2 = r.begin("advance", "推一格 → 柯尼斯堡", targets=[3384], chain="c1")
     t2.created -= 3600
     r.tick({3384: 1}, ours_id=1)
-    assert t2.status == "stopped" and len(calls) == 1     # 超时不叫
+    assert t2.status == "stopped" and calls == []        # 超时不叫
     t3 = r.begin("attack", "再来", targets=[20], chain="c1")
     r.tick({20: 1}, ours_id=1)
     t4 = r.begin("attack", "第三次", targets=[21], chain="c1")
     r.tick({21: 1}, ours_id=1)
-    assert len(calls) == 2 and t4.nudges == 0              # 链上限 2：第三次完成也不叫
-    assert t4.status == "done"
+    t5 = r.begin("attack", "第四次", targets=[22], chain="c1")
+    r.tick({22: 1}, ours_id=1)
+    assert len(calls) == 2 and t5.nudges == 0              # 链上限 2：第三次完成也不叫
+    assert t5.status == "done"
 
 
 def test_move_and_other(reg, tasks_mod):

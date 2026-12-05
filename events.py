@@ -192,18 +192,36 @@ class EventWatcher(threading.Thread):
 
     @staticmethod
     def _classify(rows: list[dict], bbox: tuple[int, int, int, int], w: int, h: int) -> dict:
-        """标题 = 最上面那行（字最大）；选项 = 最下面最多 3 行短文字；其余是正文。"""
+        """标题 = 最上面那行（字最大）；选项 = 弹窗最下面的短行；其余是正文。
+
+        怎么认选项（事件的按钮）：又短（≤30 字）、又在正文下面，而且**不跟正文左对齐**
+        ——钢铁雄心4 的正文靠左、按钮居中，按钮的左边比正文的左边缩进得多。没有长正文
+        可当参照时退回「和上一行隔得很开」的规矩。
+        """
         title = rows[0]["text"] if rows else ""
         if len(rows) >= 2 and rows[1]["h"] > rows[0]["h"] * 1.15 and rows[1]["y0"] - rows[0]["y1"] < 12:
             title = rows[1]["text"]
+        long_rows = [r for r in rows if len(r["text"]) > 24]
+        margin = None
+        if long_rows:
+            xs = sorted(r["x0"] for r in long_rows)
+            margin = xs[len(xs) // 2]
         options: list[str] = []
         opt_rows: list[dict] = []
-        rw = bbox[2] - bbox[0]
-        for r in reversed(rows[-4:]):
-            if len(r["text"]) <= 24 and (r["x1"] - r["x0"]) < 0.75 * rw and r["text"] != title:
-                options.append(r["text"])
-                opt_rows.append(r)
+        for i in range(len(rows) - 1, -1, -1):
+            r = rows[i]
+            if r["text"] == title or len(r["text"]) > 30:
+                break
+            if margin is not None:
+                is_opt = (r["x0"] - margin) > 40
             else:
+                prev = rows[i - 1] if i > 0 else None
+                is_opt = prev is None or (r["y0"] - prev["y1"]) >= 1.5 * max(r["h"], 1)
+            if not is_opt:
+                break
+            options.append(r["text"])
+            opt_rows.append(r)
+            if len(options) >= 4:
                 break
         options.reverse()
         opt_rows.reverse()
