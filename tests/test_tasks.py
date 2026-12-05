@@ -62,9 +62,9 @@ def test_chain_cap_and_timeout(reg, tasks_mod):
     t2.created -= 3600
     r.tick({3384: 1}, ours_id=1)
     assert t2.status == "stopped" and calls == []        # 超时不叫
-    t3 = r.begin("attack", "再来", targets=[20], chain="c1")
+    r.begin("attack", "再来", targets=[20], chain="c1")
     r.tick({20: 1}, ours_id=1)
-    t4 = r.begin("attack", "第三次", targets=[21], chain="c1")
+    r.begin("attack", "第三次", targets=[21], chain="c1")
     r.tick({21: 1}, ours_id=1)
     t5 = r.begin("attack", "第四次", targets=[22], chain="c1")
     r.tick({22: 1}, ours_id=1)
