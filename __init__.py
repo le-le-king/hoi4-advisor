@@ -176,6 +176,15 @@ from .watcher import SaveWatcher
 
 _trace("3 子模块 OK，开始类定义")
 
+# 前线订单实例的几何分类（frontdraw.EngineDraw.instance_geometry）→ 中文
+_FRONT_GEOMETRY_CN = {
+    "east_prussia": "东普鲁士段",
+    "home_west": "本土西长段",
+    "mixed": "混合（异常）",
+    "empty": "空（异常）",
+    "none": "尚无前线订单",
+}
+
 __all__ = ["HoI4AdvisorPlugin"]
 
 
@@ -240,11 +249,37 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             # ② 接管账本过一遍换局检查（旧格式清零 / 换局戳清账）。
             live = self._live()
             live.invalidate_confirmed()
-            self._commander().state()
+            cmd = self._commander()
+            cmd.state()
+            cmd.reset_ledger()
             logs.write(config.data_dir(),
-                       "初始化：确认缓存已清（会话级重载），接管账本已校验")
+                       "初始化：确认缓存已清（会话级重载），接管账本已校验"
+                       "并清空（重启即重载）")
         except Exception as exc:  # noqa: BLE001 初始化失败不拦启动
             logs.write(config.data_dir(), f"初始化失败（不拦启动）：{exc}")
+        try:
+            # 0.16.0：语音依赖自举——宿主用哪个解释器跑插件，缺
+            # sherpa_onnx 就装进**它自己**（后台，不拦启动）。
+            def _ensure_asr_dep():
+                import subprocess  # noqa: PLC0415
+                import sys as _sys  # noqa: PLC0415
+                try:
+                    import sherpa_onnx  # noqa: F401
+                    return
+                except Exception:  # noqa: BLE001
+                    pass
+                subprocess.run(
+                    [_sys.executable, "-m", "pip", "install", "sherpa_onnx",
+                     "-i", "https://mirrors.aliyun.com/pypi/simple/",
+                     "--only-binary", ":all:", "--quiet"],
+                    timeout=600, check=False)
+                logs.write(config.data_dir(),
+                           "语音依赖 sherpa_onnx 已自动安装（"
+                           f"{_sys.executable}）")
+            threading.Thread(target=_ensure_asr_dep, name="asr-dep",
+                             daemon=True).start()
+        except Exception as exc:  # noqa: BLE001
+            logs.write(config.data_dir(), f"语音依赖自举没起来：{exc}")
         try:
             self._ensure_watcher()
         except Exception as exc:  # noqa: BLE001 记录原因，别静默吞掉
@@ -509,6 +544,19 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             self, log=lambda msg: logs.write(data_dir, msg))
         self._front_watch.start()
         logs.write(data_dir, "前线哨兵已启动（开局总览 + 交火/推进通报）")
+        # 0.16.13：开局就把「全世界前线归属 + 阵营普查」放后台算起来（约 12 + 3 秒），
+        # 不等面板来问——猫娘第一次查边境段就能秒回（12-05 真机：冷查 26 秒撞看门狗）
+        def _warm() -> None:
+            time.sleep(8.0)            # 等存档解析/玩家国认出来
+            for _ in range(6):         # 没认到玩家国就 10 秒后再试，最多 6 次
+                try:
+                    fs = self._front_scan_state()
+                    if fs.get("result") is not None:
+                        return
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(10.0)
+        threading.Thread(target=_warm, daemon=True, name="hoi4-front-warm").start()
         return self._front_watch
 
     def _front_remember(self, text: str, kind: str = "note") -> None:
@@ -2022,6 +2070,9 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                        "description": "drawfront 用：前线序号（efronts 里的 66:x；留 0 自动挑）"},
                 "idx": {"type": "integer",
                         "description": "drawfront 用：画第几段（-1 = 自动挑第一条合法段）"},
+                "section_hint": {"type": "string",
+                                 "description": "drawfront 用：该段的「我方省id」（hoi4_border_sections "
+                                                "给的原样填，逗号分隔）。引擎会重排段，按省名单匹配才不会画错段"},
             },
             "required": ["action"],
         },
@@ -2029,13 +2080,15 @@ class HoI4AdvisorPlugin(NekoPluginBase):
     async def hoi4_take_command(self, *, action: str = "status", army: str = "",
                                 line: str = "", country: str = "",
                                 target: str = "", units: str = "",
-                                gi: int = 0, fi: int = 0, idx: int = -1):
+                                gi: int = 0, fi: int = 0, idx: int = -1,
+                                section_hint: str = ""):
         """接管/观察/守线/推进/交回。"""
         from . import command as command_mod
 
         action, army, line, country = _s(action), _s(army), _s(line), _s(country)
         target = _s(target)
         units = _s(units)
+        section_hint = _s(section_hint)
         act = action.strip().lower()
         # 0.13.5：encircle 的目标国常被模型塞进 country（玩哪国）参数——
         # 必须在认人**之前**纠正，否则这次调用会拿别国的部队表对账
@@ -2398,16 +2451,18 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                                  "front": res.get("front") or [],
                                  "bad": res.get("bad") or []}}
 
-            if act in ("efronts", "engine_fronts", "enginefronts", "引擎前线",
+            if act in ("efronts", "engine_fronts", "engine_fronts", "引擎前线",
                        "引擎前线清单", "前线清单"):
                 # 0.14.2：引擎原生画线的两份清单。前线（66:x）是引擎每天/每整点
                 # 重算好的可画位置，段就是其中一段边境；命令组（53:x）对应游戏
                 # 里的集团军——drawfront 要挂在这两组序号上。
+                # 0.16.11：前线清单按阵营给——我国接壤几段、盟友国境几段、对哪些国家。
                 from . import frontdraw as _fd
 
                 def _efronts():
                     ed = _fd.EngineDraw(live)
-                    return {"groups": ed.groups(), "fronts": ed.fronts()}
+                    return {"groups": ed.groups(),
+                            "side": self._side_front_rows(live, addr)}
                 try:
                     r = await asyncio.wait_for(asyncio.to_thread(_efronts),
                                                timeout=25.0)
@@ -2417,21 +2472,35 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 except Exception as exc:  # noqa: BLE001
                     return self._agent_error(exc)
                 grps = r.get("groups") or []
-                rows = r.get("fronts") or []
+                side = r.get("side") or {}
+                if side.get("pending"):
+                    return {"ok": True,
+                            "display": side.get("pending_detail") or
+                                       "全服版图还在加载（面板顶部进度条第 4 步），几秒后再看。",
+                            "say": "前线清单还在算。", "hint": "原样转发。"}
+                rows = side.get("rows") or []
                 if not rows and not grps:
-                    msg = ("引擎现在既没有命令组也没有可画前线。"
+                    msg = ("引擎现在既没有命令组也没有我方阵营的可画前线。"
                            "进地图后等引擎下一次整点重算，或先在游戏里选中部队。")
                     return {"ok": True, "display": msg,
                             "say": "引擎还没算出可画的线。",
                             "hint": "原样转发。"}
-                frows = "；".join(f"66:{x['id']}（{x['sections']} 段）"
-                                  for x in rows[:8]) or "（无）"
+                own = [x for x in rows if x["side"] == "本国"]
+                ally = [x for x in rows if x["side"] == "盟友"]
+                enemies = sorted({e for x in rows for e in x["enemies"]})
                 grps_s = "、".join(f"53:{g}" for g in grps[:8]) or "（无）"
-                return {"ok": True,
-                        "display": f"命令组：{grps_s}\n可画前线：{frows}",
-                        "say": f"引擎现在有 {len(grps)} 个命令组、{len(rows)} 条可画前线。",
-                        "hint": "原样转发。drawfront 用这两组序号。",
-                        "meta": {"groups": grps, "fronts": rows}}
+                msg = (f"命令组：{grps_s}\n"
+                       f"我方阵营可画前线（{side.get('n_fronts')} 条 / {side.get('n_secs')} 段）："
+                       f"我国直接接壤 {len(own)} 段，阵营接壤（盟友国境）{len(ally)} 段；"
+                       f"对面国家：{'、'.join(enemies) or '无'}。")
+                return {"ok": True, "display": msg,
+                        "say": (f"我方阵营现在有 {len(grps)} 个命令组、{side.get('n_secs')} 个可画段，"
+                                f"我国接壤 {len(own)} 段、盟友国境 {len(ally)} 段。"),
+                        "hint": "原样转发。细看哪国用 hoi4_border_sections；drawfront 用这两组序号。",
+                        "meta": {"groups": grps,
+                                 "sections": [{k: x[k] for k in ("front_id", "section_index",
+                                                                 "section_id", "side", "enemies")}
+                                              for x in rows]}}
 
             if act in ("edraw", "drawfront", "engine_draw", "引擎画线", "画线"):
                 # 0.14.2：引擎原生画线（p299 实弹序列）：把前线段挂到命令组，
@@ -2503,10 +2572,26 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                             use_fi = int(ok_rows[0]["id"])
                             if use_idx < 0:
                                 use_idx = int(ok_rows[0]["first_ok"])
-                    return (ed.draw(use_gi, use_fi, use_idx,
-                                    country_addr=addr), use_gi, use_fi)
+                    # 0.16.6：段身份只认省名单——模型把 border_sections 的「我方省id」
+                    # 原样填进 section_hint，这里按重合度挑段，引擎重排也不怕
+                    # （注意：本函数后面有个局部变量叫 re，别在这里用 re 模块）
+                    hint = [int(tok) for tok in
+                            section_hint.replace(",", " ").replace("，", " ")
+                            .replace("、", " ").split()
+                            if tok.strip().isdigit()]
+                    r = ed.draw(use_gi, use_fi, use_idx, country_addr=addr,
+                                section_hint=hint or None)
+                    # 0.16.5：实例由 Execute 在下一 tick 建出，等 3 秒读回几何判段
+                    # （判据从「看地图」升级为「读实例 inst+0x90 省 id 列表」）。
+                    geom: dict = {}
+                    try:
+                        time.sleep(3.0)
+                        geom = ed.instance_geometry(use_gi)
+                    except Exception:  # noqa: BLE001 读回失败不影响画线结果
+                        geom = {}
+                    return r, use_gi, use_fi, geom
                 try:
-                    r, use_gi, use_fi = await asyncio.wait_for(
+                    r, use_gi, use_fi, geom = await asyncio.wait_for(
                         asyncio.to_thread(_edraw), timeout=30.0)
                 except _fd.DrawError as exc:
                     return {"ok": False, "display": exc.msg,
@@ -2516,10 +2601,15 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 msg = (f"引擎画线完成：命令组 53:{use_gi} ← 前线 66:{use_fi}"
                        f" 第 {r['section_idx']} 段（共 {r['section_count']} 段）。"
                        "引擎马上自己执行并分配部队，让用户看地图上有没有出现新前线。")
+                fg = geom.get("front_geometry") if geom else None
+                if fg:
+                    msg += " 实例读回：几何落在" + _FRONT_GEOMETRY_CN.get(fg, fg) + "。"
+                    if fg not in ("east_prussia", "home_west"):
+                        msg += "（异常：请调 hoi4_front_geometry 复查）"
                 return {"ok": True, "say": "线画好了，引擎正在摆部队。",
                         "display": msg,
                         "hint": "原样转发。这是引擎自己的命令，不要再下移动令。",
-                        "meta": r}
+                        "meta": {**r, "geometry": geom}}
 
             if act in ("front", "画前线", "铺前线", "拉前线", "划线",
                        "draw_front", "drawline"):
@@ -3275,9 +3365,12 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         if not rows:
             return {"ok": True, "display": str(res.get("note") or head),
                     "hint": "原样转发。不接壤就说打不着，别顺着用户编。"}
+        lines = [head, ""]
+        # 0.16.8：原来这两行顺序反了——版图超过 3 分钟（age_note 非空）时
+        # lines 还没定义就 append，整个工具报 UnboundLocalError（12-05 真机：
+        # 版图 168 秒前扫的 → 秒失败）
         if age_note:
             lines.append(age_note.lstrip("\n"))
-        lines = [head, ""]
         for r in rows[:20]:
             # 州名会重复（一个州里有好几个省），带上省号才认得出哪格是哪格
             # ——调兵的令本来就能拿省号说事。
@@ -3310,6 +3403,388 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                                    r["units_total"],
                                    "our_units": r["our_units"]}
                                   for r in rows]}}
+
+    # ── 阵营前线普查（0.16.11）：本国 vs 盟友分开列 ─────────────────────
+
+    def _side_front_rows(self, live, player_addr: int, target_id: int = 0) -> dict:
+        """我方阵营参与的全部可画段（游戏前线工具显示的那份引擎清单），只读。
+
+        每段标：side = "本国"（段上有我国省）或 "盟友"（全是盟友国境，同样可画、
+        兵要借道）、对面敌国及各省数（按边境省份对里非我方阵营的控制者算）、
+        我方/盟友省数、段上地名、我方省 id（给 drawfront 的 section_hint）。
+        ``target_id`` 给了就只留与该国接壤的段。
+
+        0.16.13 去重：引擎里同一条边境会有多个 CFront 对象（12-05 真机：德波边境
+        在 66:2 / 66:228 / 66:1798 各有一份，省名单完全相同）——玩家画线用的是最早
+        那份（66:2，手动钩子抓到的段对象与编排取到的一致）。按「全部段的省名单」
+        签名去重，每条边境只留 id 最小的一条，重复数如实报。
+        结果按 (pid, base, target, 阵营) 缓存 20 秒。
+        """
+        from . import frontdraw as _fd
+        ed = _fd.EngineDraw(live)
+        ag = ed._ag()
+        cfg = ed._cfg()
+        ger_id = ag.d(player_addr + 0x18)
+        # 工具里必须用 peek 版——非 peek 的 control_map 一见 tool_active 就让位返回空
+        ctrl = live.control_map(peek_only=True, max_stale=1800.0) or {}
+        if not ctrl.get("prov_ctrl"):
+            live.control_map_background(force=True)
+            return {"pending": True}
+        prov_ctrl = {int(k): int(v) for k, v in (ctrl.get("prov_ctrl") or {}).items()}
+        names = {int(k): str(v) for k, v in (ctrl.get("names") or {}).items()}
+        friendly = live.friendly_country_ids(ag, player_addr) or {ger_id}
+        friendly = {int(c) for c in friendly}
+        cache_key = (ag.pid, ag.base, tuple(sorted(friendly)))
+        cache = getattr(self, "_side_rows_cache", None)
+        if cache and cache[0] == cache_key and time.time() - cache[1] < 60.0:
+            all_rows = cache[2]["rows"]
+            rows = [r for r in all_rows if (not target_id or target_id in r["enemy_ids"])]
+            out = dict(cache[2])
+            out["rows"] = rows
+            out["cached"] = True
+            return out
+        # 缓存冷：先把后台扫描起起来（没起过就此刻起），它在跑就等它（最多 8 秒），
+        # 还没完就如实回「还在算」——工具线程绝不同步扫 1642 条（12-05 真机 26 秒撞看门狗）
+        fs = self._front_scan_state()
+        th = fs.get("thread") if fs else None
+        if fs and fs.get("result") is None:
+            if th is not None and th.is_alive():
+                th.join(timeout=5.0)
+            cache = getattr(self, "_side_rows_cache", None)
+            if cache and cache[0] == cache_key:
+                all_rows = cache[2]["rows"]
+                rows = [r for r in all_rows if (not target_id or target_id in r["enemy_ids"])]
+                out = dict(cache[2])
+                out["rows"] = rows
+                out["cached"] = True
+                return out
+            if fs.get("error"):
+                return {"pending": True, "pending_detail": f"前线清单算不出来：{fs['error']}"}
+            if th is not None and th.is_alive():
+                p = fs.get("progress") or {}
+                return {"pending": True,
+                        "pending_detail": f"前线清单还在算（已看 {int(p.get('done') or 0)} / "
+                                          f"{int(p.get('total') or 0)} 条），几秒后再查一次"}
+        namer = self._place_namer()
+        n_secs = 0
+        t_scan = time.time()
+        fronts = ed.our_fronts(ag, cfg, friendly, prov_ctrl)
+        by_front: list[tuple[int, list[dict]]] = []
+        for row in fronts:
+            ents = []
+            # 前线归属已在前线层面判过（side_front_scan），这里不再逐段采样，省 85 条读/段
+            for ent in ed._front_scan(ag, cfg, row["front"]):
+                n_secs += 1
+                side = [p for p in ent["provs_our"] if prov_ctrl.get(p) in friendly]
+                if not side:
+                    continue
+                own = [p for p in side if prov_ctrl.get(p) == ger_id]
+                ally = [p for p in side if prov_ctrl.get(p) != ger_id]
+                enemy_ctrl: dict[int, int] = {}
+                for p in ent["provs"]:
+                    c = prov_ctrl.get(p)
+                    if c and c not in friendly:
+                        enemy_ctrl[c] = enemy_ctrl.get(c, 0) + 1
+                if not enemy_ctrl:
+                    continue
+                ents.append((ent, side, own, ally, enemy_ctrl))
+            if ents:
+                by_front.append((row["id"], ents))
+        # 去重：同一条边境的多个 CFront 对象 → 省名单签名相同 → 只留 id 最小的
+        seen: dict[tuple, int] = {}
+        dup_total = 0
+        for fid, ents in sorted(by_front, key=lambda t: t[0]):
+            sig = (frozenset(p for (_, side, _, _, _) in ents for p in side),
+                   frozenset(c for (_, _, _, _, ec) in ents for c in ec))
+            if sig in seen:
+                dup_total += 1
+                continue
+            seen[sig] = fid
+        keep = set(seen.values())
+        rows: list[dict] = []
+        for fid, ents in by_front:
+            if fid not in keep:
+                continue
+            for ent, side, own, ally, enemy_ctrl in ents:
+                enemies = [names.get(c, f"国{c}")
+                           for c in sorted(enemy_ctrl, key=lambda c: -enemy_ctrl[c])]
+                rows.append({
+                    "front_id": fid,
+                    "section_index": ent["idx"],
+                    "section_id": ent["sid"],
+                    "side": "本国" if own else "盟友",
+                    "own": len(own), "ally": len(ally),
+                    "enemies": enemies,
+                    "enemy_ids": sorted(enemy_ctrl),
+                    "enemy_counts": {names.get(c, f"国{c}"): n for c, n in enemy_ctrl.items()},
+                    "names": [namer(p) for p in (own + ally)[:6]],
+                    "side_ids": sorted(side)[:30],
+                })
+        n_fronts = len(keep)
+        out_all = {"pending": False, "rows": rows, "ger_id": ger_id, "names": names,
+                   "friendly": sorted(friendly), "n_fronts": n_fronts, "n_secs": n_secs,
+                   "n_dup": dup_total, "n_prov": len(prov_ctrl),
+                   "elapsed": time.time() - t_scan}
+        self._side_rows_cache = (cache_key, time.time(), out_all)
+        rows = [r for r in rows if (not target_id or target_id in r["enemy_ids"])]
+        out = dict(out_all)
+        out["rows"] = rows
+        return out
+
+    @staticmethod
+    def _fmt_side_rows(rows: list[dict]) -> list[str]:
+        """把普查行分成「本国 / 盟友」两组渲染。"""
+        out: list[str] = []
+        own = [r for r in rows if r["side"] == "本国"]
+        ally = [r for r in rows if r["side"] == "盟友"]
+        for label, group in (("■ 本国直接接壤（段上有我国省份）", own),
+                             ("■ 阵营接壤·盟友国境（可画，兵要借盟友的地）", ally)):
+            out.append(f"{label}：{len(group)} 段")
+            for r in group:
+                en = "、".join(f"{k} {v} 省" for k, v in r["enemy_counts"].items())
+                out.append(f"  · 前线 66:{r['front_id']} 段{r['section_index']}"
+                           f"（段id {r['section_id']}）（我国省 {r['own']} / 盟友省 {r['ally']}；"
+                           f"对面：{en}）段上地名：{'、'.join(r['names'])}")
+        return out
+
+    @llm_tool(
+        name="hoi4_border_sections",
+        description=(
+            "**边境段清单（按阵营，本国与盟友分开列）**：列出引擎当前算出的、我方阵营"
+            "可画的全部前线段——每段带「本国 / 盟友」归属、对面的敌国及各省数、段上地名。"
+            "target 填国名（如「波兰」）→ 只列与该国接壤的段，并分开说"
+            "「我国与它接壤几段、阵营（盟友国境）另有几段」；"
+            "**target 留空 → 列出我国与哪些国家接壤各几段、阵营与哪些国家接壤各几段**。"
+            "配合 hoi4_armies_live 看军队分布，**再由你自己决定**每个集团军守哪一段，"
+            "然后逐段调 hoi4_take_command 的 action=drawfront（填 gi/fi/idx/section_hint）。"
+            "用户问「跟波兰有几条前线」「我们和谁接壤」「盟友那边有哪些前线」时调用。"
+            "**这是只读的：它不画线、不动兵。**"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "target": {"type": "string",
+                           "description": "目标国名，如「波兰」；留空 = 列出全部接壤国家"},
+            },
+            "required": [],
+        },
+    )
+    async def hoi4_border_sections(self, target: str = ""):
+        t = _s(target).strip()
+        live = self._live()
+        live.mark_tool(25.0)
+        player, err = await self._player_only("")
+        if err is not None:
+            return err
+
+        def work():
+            tgt_id = 0
+            if t:
+                tgt = live.locate_named(t)
+                tgt_addr = (tgt.get("addr") if isinstance(tgt, dict) else tgt) or 0
+                if not tgt_addr:
+                    return None, f"没认出「{t}」这个国家"
+                ag = live.connect()
+                try:
+                    tgt_id = ag.d(tgt_addr + 0x18)
+                finally:
+                    ag.close()
+            return self._side_front_rows(live, player["addr"], tgt_id), ""
+
+        try:
+            res, err = await asyncio.wait_for(asyncio.to_thread(work),
+                                              timeout=25.0)
+        except asyncio.TimeoutError:
+            return {"ok": False, "display": "边境段扫描超时，稍后再试一次。",
+                    "hint": "原样转发。"}
+        except Exception as exc:  # noqa: BLE001
+            return self._agent_error(exc)
+        if err:
+            return {"ok": False, "display": err, "hint": "原样转发。"}
+        if res.get("pending"):
+            return {"ok": False,
+                    "display": res.get("pending_detail") or
+                               "全服版图还在加载（面板顶部进度条第 4 步；首扫 5–25 秒），几秒后重调一次本工具。",
+                    "hint": "原样转发。"}
+        rows = res["rows"]
+        if not rows:
+            logs.write(config.data_dir(),
+                       f"边境段普查：「{t or '全部'}」无段：我方阵营前线 {res['n_fronts']} 条，"
+                       f"过我方筛的段 {res['n_secs']} 个，版图 {res['n_prov']} 省，"
+                       f"阵营 {len(res['friendly'])} 国，耗时 {res['elapsed']:.1f}s"
+                       "（可能：战后才有前线/读档重建窗口/版图过期）")
+            return {"ok": False,
+                    "display": (f"引擎现在没有与「{t}」共存的边境段"
+                                f"（等引擎整点重算，或确认两国接壤）。" if t else
+                                "引擎现在没有给我方阵营算出任何前线（读档后约 1–2 分钟，或还没参战）。"),
+                    "hint": "原样转发。"}
+        lines: list[str] = []
+        meta_rows: list[dict] = []
+        dup_note = (f"（引擎里同一条边境另有 {res['n_dup']} 个重复前线对象，已只列每个边境最早的一条）"
+                    if res.get("n_dup") else "")
+        if t:
+            own = [r for r in rows if r["side"] == "本国"]
+            ally = [r for r in rows if r["side"] == "盟友"]
+            lines.append(f"与「{t}」接壤的可画前线段：我国直接接壤 {len(own)} 段，"
+                         f"阵营（盟友国境）另有 {len(ally)} 段。{dup_note}")
+            lines += self._fmt_side_rows(rows)
+        else:
+            by_enemy: dict[str, dict[str, list]] = {}
+            for r in rows:
+                for en in r["enemies"]:
+                    by_enemy.setdefault(en, {"本国": [], "盟友": []})[r["side"]].append(r)
+            own_c = sorted((en for en, d in by_enemy.items() if d["本国"]),
+                           key=lambda e: -len(by_enemy[e]["本国"]))
+            ally_c = sorted((en for en, d in by_enemy.items() if d["盟友"]),
+                            key=lambda e: -len(by_enemy[e]["盟友"]))
+            lines.append(f"我方阵营（{res['n_fronts']} 条前线、{res['n_secs']} 个可画段，"
+                         f"按战争/阵营算，盟友国境同样可画）：{dup_note}")
+            lines.append(f"■ 我国直接接壤的国家 {len(own_c)} 个："
+                         + ("、".join(f"{en} {len(by_enemy[en]['本国'])} 段" for en in own_c) or "无"))
+            lines.append(f"■ 阵营接壤的国家 {len(ally_c)} 个（盟友国境上的段）："
+                         + ("、".join(f"{en} {len(by_enemy[en]['盟友'])} 段" for en in ally_c) or "无"))
+            lines.append("要细看哪个国家的段，把国名填进 target 再查一次。")
+            for r in rows:
+                meta_rows.append({k: r[k] for k in ("front_id", "section_index", "section_id",
+                                                     "side", "own", "ally", "enemies", "names")})
+        lines.append("**段的身份只认地名**（如柯尼斯堡/埃姆兰-马祖伦=东普鲁士段，"
+                     "波美拉尼亚/西里西亚=本土段），不要按省数或序号猜。")
+        if t:
+            lines.append("下一步：调 hoi4_armies_live 看军队分布，由你决定谁守哪段，然后逐段 "
+                         "hoi4_take_command action=drawfront（gi=集团军编号，fi=front_id，"
+                         "idx=section_index，section_hint=该段的「我方省id」原样填入）。画完看「实例读回」。")
+            for r in rows:
+                meta_rows.append({"front_id": r["front_id"], "section_index": r["section_index"],
+                                  "section_id": r["section_id"], "side": r["side"],
+                                  "我方省数": r["own"], "盟方省数": r["ally"],
+                                  "敌国": r["enemies"], "段上地名": "、".join(r["names"]),
+                                  "我方省id": ",".join(str(p) for p in r["side_ids"])})
+        return {"ok": True, "display": "\n".join(lines), "meta": {"sections": meta_rows}}
+
+    @llm_tool(
+        name="hoi4_armies_live",
+        description=(
+            "**集团军实时分布**：我方每个集团军的师数，以及各师现在驻在"
+            "哪些城市/州。配合 hoi4_border_sections 使用：先看边境段在哪，"
+            "再看军队在哪，**然后由你自己决定**谁守哪段"
+            "（配对决策是你的，代码只执行）。**只读。**"
+        ),
+        parameters={"type": "object", "properties": {}, "required": []},
+    )
+    async def hoi4_armies_live(self):
+        live = self._live()
+        live.mark_tool(25.0)
+        player, err = await self._player_only("")
+        if err is not None:
+            return err
+
+        def work():
+            from . import frontdraw as _fd
+            from .frontdraw import _heap
+            ed = _fd.EngineDraw(live)
+            ag = ed._ag()
+            cfg = ed._cfg()
+            army_vt = int(live._vt("CArmy")) + ag.base
+            ddata = ag.q(player["addr"] + 0x2F8)
+            dsize = ag.d(player["addr"] + 0x304)
+            by_id = {}
+            for k in range(min(dsize, 1000)):
+                a = ag.q(ddata + k * 8)
+                if _heap(a) and ag.q(a) == army_vt:
+                    by_id[ag.d(a + 0x24)] = a
+            namer = self._place_namer()
+            sc = json.loads(Path(config.data_dir(), "state_cache.json")
+                            .read_text(encoding="utf8"))
+            rows = []
+            for grp in (sc.get("oob") or {}).get("army_groups") or []:
+                for a in grp.get("armies") or []:
+                    ids = [int(d.get("id") or 0)
+                           for d in a.get("divisions") or []]
+                    locs = []
+                    for i in ids:
+                        p = by_id.get(i)
+                        if not p:
+                            continue
+                        try:
+                            pv = ag.d(p + 0x38)
+                            if 0 < pv < 40000:
+                                locs.append(namer(pv))
+                        except Exception:  # noqa: BLE001
+                            continue
+                    rows.append({"army": a.get("name") or "",
+                                 "army_id": a.get("id"),
+                                 "师数": len(ids),
+                                 "内存命中": len(locs),
+                                 "驻地": "、".join(locs[:6])})
+            return rows
+
+        try:
+            rows = await asyncio.wait_for(asyncio.to_thread(work),
+                                          timeout=25.0)
+        except asyncio.TimeoutError:
+            return {"ok": False, "display": "军队分布扫描超时，稍后再试。",
+                    "hint": "原样转发。"}
+        except Exception as exc:  # noqa: BLE001
+            return self._agent_error(exc)
+        lines = [f"我方集团军分布（共 {len(rows)} 个军）："]
+        for r in rows:
+            lines.append(f"  · {r['army']}：{r['师数']} 个师"
+                         f"（内存命中 {r['内存命中']}）"
+                         f" 驻地：{r['驻地'] or '读不到'}")
+        lines.append("下一步：结合 hoi4_border_sections 的段清单，"
+                     "由你决定谁守哪段，逐段 "
+                     "hoi4_take_command action=drawfront"
+                     "（target/front_id/section_index/armies）。")
+        return {"ok": True, "display": "\n".join(lines),
+                "meta": {"armies": rows}}
+
+    @llm_tool(
+        name="hoi4_front_geometry",
+        description=(
+            "**画线结果读回（只读，不靠人眼）**：读集团军的前线订单实例，"
+            "报告渲染几何落在哪段：east_prussia=东普鲁士段、home_west=本土西长段、"
+            "mixed=混合（异常）、empty=空（异常）、none=尚无前线订单；附段 id、"
+            "起止千分比、路径省数。drawfront 后 ≥3 秒调用；"
+            "用户问「线画在哪了」「画对没有」「线怎么在东普鲁士」时调用。"
+        ),
+        parameters={"type": "object",
+                    "properties": {"gi": {"type": "integer",
+                                          "description": "集团军编号（hoi4_armies_live 的 army_id）；留 0 = 全部集团军"}},
+                    "required": []},
+    )
+    async def hoi4_front_geometry(self, gi: int = 0):
+        live = self._live()
+        live.mark_tool(20.0)
+
+        def work():
+            from . import frontdraw as _fd
+            ed = _fd.EngineDraw(live)
+            if int(gi) > 0:
+                return {str(gi): ed.instance_geometry(int(gi))}
+            sc = json.loads(Path(config.data_dir(), "state_cache.json")
+                            .read_text(encoding="utf8"))
+            gids = sorted({int(a.get("id") or 0)
+                           for g in (sc.get("oob") or {}).get("army_groups") or []
+                           for a in g.get("armies") or []})
+            return {str(g): ed.instance_geometry(g) for g in gids}
+
+        try:
+            res = await asyncio.wait_for(asyncio.to_thread(work), timeout=20.0)
+        except asyncio.TimeoutError:
+            return {"ok": False, "display": "读前线订单实例超时，稍后再试。",
+                    "hint": "原样转发。"}
+        except Exception as exc:  # noqa: BLE001
+            return self._agent_error(exc)
+        lines = ["前线订单实例读回："]
+        for g, r in res.items():
+            fg = r.get("front_geometry")
+            insts = [x for x in (r.get("instances") or []) if x.get("type") == 2]
+            det = "；".join(
+                f"段id={x['section_id']} 范围={x['range']} 路径省={x['provinces']}"
+                f"(东普鲁士{x['east_prussia']}/本土{x['home_west']})" for x in insts)
+            lines.append(f"  · 53:{g}：{_FRONT_GEOMETRY_CN.get(fg, fg or '?')}"
+                         + (f"（{det}）" if det else ""))
+        return {"ok": True, "display": "\n".join(lines), "meta": {"groups": res}}
 
     @llm_tool(
         name="hoi4_frontline",
@@ -4050,7 +4525,12 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             "哪国几个师、我方邻省能调几个师），里面没有建议也没有排序，打哪由你自己判断；"
             "action=efronts 看引擎算好的可画前线清单（66:序号）和命令组（53:序号）；"
             "action=drawfront **引擎画线（画前线的唯一方式）**：把前线 66:fi 的"
-            "第 idx 段挂到命令组 53:gi，引擎自己分配部队——gi/fi 填 0 自动挑；"
+            "第 idx 段挂到命令组 53:gi（gi=hoi4_armies_live 里的 army_id，"
+            "即集团军编号），arg6 自动带上该集团军的全部师；多集团军守同一段就"
+            "各自调一次。**包围某国的标准三步**：① hoi4_border_sections(target)"
+            " 看有几段边境、各在哪；② hoi4_armies_live 看各军在哪；"
+            "③ 由你决定谁守哪段，逐段调本工具（不同段可不同军，同段也可多军）；"
+            "gi/fi 填 0 才是全自动编排（决策归你时别用自动）。"
             "action=advance 推一格（微操的基本动作）：用 target 点名"
             "**紧挨着我们的那一格**，只让挨着它的我方部队进攻它；"
             "**units 用来点名具体哪几个师**（add/remove 接管表用），"
@@ -4067,9 +4547,10 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 "army": {"type": "string", "description": "第9集团军"},
                 "target": {"type": "string",
                            "description": "advance 推的那一格：省号或地名"},
-                "gi": {"type": "integer", "description": "drawfront：命令组 53:x，留 0 自动挑"},
-                "fi": {"type": "integer", "description": "drawfront：前线 66:x，留 0 自动挑"},
-                "idx": {"type": "integer", "description": "drawfront：第几段，-1 自动"},
+                "gi": {"type": "integer", "description": "drawfront：命令组 53:x = 集团军编号（hoi4_armies_live 的 army_id）；留 0 自动挑"},
+                "fi": {"type": "integer", "description": "drawfront：前线 66:x（hoi4_border_sections 的 front_id）；留 0 自动挑"},
+                "idx": {"type": "integer", "description": "drawfront：第几段（hoi4_border_sections 的 section_index）；-1 自动"},
+                "section_hint": {"type": "string", "description": "drawfront：该段的「我方省id」（hoi4_border_sections 给的，逗号分隔，原样填）"},
                 "units": {"type": "string",
                           "description": "派哪几个师：番号「第3山地师」/兵种「装甲」/uid「96,97」，"
                                          "逗号分隔（add / remove 用）"},
@@ -4082,10 +4563,12 @@ class HoI4AdvisorPlugin(NekoPluginBase):
     async def entry_take_command(self, action: str = "status", army: str = "",
                                  line: str = "", country: str = "",
                                  target: str = "", units: str = "",
-                                 gi: int = 0, fi: int = 0, idx: int = -1, **_):
+                                 gi: int = 0, fi: int = 0, idx: int = -1,
+                                 section_hint: str = "", **_):
         return Ok(await self.hoi4_take_command(
             action=action, army=army, line=line, country=country,
-            target=target, units=units, gi=gi, fi=fi, idx=idx))
+            target=target, units=units, gi=gi, fi=fi, idx=idx,
+            section_hint=section_hint))
 
     _trace("3.2 entry_look / entry_take_command 注册完成")
 
@@ -5170,6 +5653,262 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             except Exception as exc:  # noqa: BLE001
                 out["error"] = f"师位置读不出来：{exc}"
             return out
+        return Ok(await asyncio.to_thread(build))
+
+    # ── 就绪进度（0.16.8）：面板进度条 + 工具「还在加载」的统一口径 ─────
+
+    def _front_scan_state(self) -> dict:
+        """后台扫前线归属（0.16.13）：每个 (pid, base) 起一次线程，状态放 self._front_scan：
+        {key, thread, result, progress, error}。失败后 10 秒才允许重起。
+
+        扫的是全世界一千多条前线（游戏前线工具那份清单）的归属——只对新句柄 id
+        每条 3 读，冷扫约 12 秒，必须放后台，面板进度条边扫边读 progress。
+        """
+        live = self._live()
+        try:
+            st_now = nekoagent.status(refresh=True)
+            key = (int(st_now.get("pid") or 0), int(st_now.get("base") or 0))
+            if not key[0]:
+                ag0 = live.connect()
+                try:
+                    key = (int(ag0.pid), int(ag0.base))
+                finally:
+                    ag0.close()
+        except Exception:  # noqa: BLE001
+            key = (0, 0)
+        st = getattr(self, "_front_scan", None)
+        if not (st and st.get("key") == key and key != (0, 0)):
+            st = {"key": key, "thread": None, "result": None, "progress": None,
+                  "error": "", "started": 0.0}
+            self._front_scan = st
+        if key == (0, 0):
+            return st
+        alive = st["thread"] is not None and st["thread"].is_alive()
+        if st["result"] is None and not alive and time.time() - st["started"] > 10.0:
+            st["started"] = time.time()
+            st["error"] = ""
+            st["progress"] = {"done": 0, "total": 0, "ours": 0, "running": True}
+
+            def _run() -> None:
+                addr = 0
+                try:
+                    from . import frontdraw as _fd
+                    ed = _fd.EngineDraw(live)
+                    ag = ed._ag()
+                    owners: set[int] | None = None
+                    try:
+                        hint = self._player_hint()
+                        want = hint.get("name") or hint.get("tag") or ""
+                        loc = live.locate_named(want) if want else None
+                        addr = ((loc.get("addr") if isinstance(loc, dict) else loc) or 0) if loc else 0
+                        if addr:
+                            owners = live.friendly_country_ids(ag, addr) or {ag.d(addr + 0x18)}
+                    except Exception:  # noqa: BLE001
+                        owners = None
+                    if not owners:
+                        raise RuntimeError("认不到玩家国家，无法判定我方前线")
+                    st["result"] = ed.side_front_scan(ag, set(owners), progress=st["progress"])
+                except Exception as exc:  # noqa: BLE001
+                    st["error"] = f"{type(exc).__name__}: {exc}"
+                    st["progress"] = None
+                    return
+                # 顺手把「阵营前线普查」做热（去重、认对面国家），猫娘第一次查就是秒回
+                try:
+                    if addr:
+                        self._side_front_rows(live, int(addr), 0)
+                except Exception:  # noqa: BLE001 预热失败不影响就绪判定
+                    pass
+
+            th = threading.Thread(target=_run, daemon=True, name="hoi4-front-scan")
+            st["thread"] = th
+            th.start()
+        return st
+
+    def _readiness(self) -> dict:
+        """本局插件数据加载进度。面板每 2 秒轮询，这里 4 秒内只算一次。
+
+        五个必选步骤：游戏连接 → 存档解析 → 玩家国家 → 全服版图 → 前线结构。
+        版图冷时**强制**起一次后台扫描（不等工具让位）——它是所有前线/接壤
+        工具的前置，越早扫完越少超时（12-05 复盘：用户连着问，哨兵一直让位，
+        首扫拖到 7 分钟后）。前线结构只看引擎有没有算出段（读档后 1–2 分钟
+        重建窗口内会是 0），10 秒探一次。
+        """
+        now = time.time()
+        cached = getattr(self, "_readiness_cache", None)
+        if cached and now - cached[0] < 4.0:
+            return dict(cached[1])
+        steps: list[dict] = []
+        live = self._live()
+
+        # ① 游戏连接
+        try:
+            st = nekoagent.status(refresh=False)
+            connected = st.get("state") == "ready" and int(st.get("pid") or 0) > 0
+            if not connected:
+                st = nekoagent.status(refresh=True)
+                connected = st.get("state") == "ready" and int(st.get("pid") or 0) > 0
+            detail = (f"pid {st.get('pid')}" if connected
+                      else (st.get("detail") or "没找到 hoi4.exe"))
+            if connected:
+                try:
+                    detail += f"，代理 {nekoagent.probe_ver().get('ver') or '?'}"
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception as exc:  # noqa: BLE001
+            connected, detail = False, f"{type(exc).__name__}: {exc}"
+        steps.append({"key": "game", "label": "游戏连接", "done": connected,
+                      "detail": detail, "required": True})
+
+        # ② 存档解析
+        try:
+            w = self._watcher
+            ws = (w.status() if w is not None else {}) or {}
+            save_ready = ws.get("state") == "ready" and bool(ws.get("save_file"))
+            if save_ready:
+                detail = " ".join(x for x in (str(ws.get("save_date") or ""),
+                                              Path(str(ws.get("save_file"))).name) if x)
+            else:
+                detail = {"parsing": "解析中（约 20 秒）",
+                          "no_save": "没找到存档",
+                          "starting": "等待存档目录探测"}.get(str(ws.get("state")), str(ws.get("state") or "未启动"))
+                if ws.get("error"):
+                    detail += f"：{ws.get('error')}"
+        except Exception as exc:  # noqa: BLE001
+            save_ready, detail = False, f"{type(exc).__name__}: {exc}"
+        steps.append({"key": "save", "label": "存档解析", "done": save_ready,
+                      "detail": detail, "required": True})
+
+        # ③ 玩家国家（已确认，或存档里有玩家国名可供自动定位——工具两条路都能走）
+        player_done, detail = False, "等游戏连接"
+        if connected:
+            try:
+                conf = live.confirmed_country()
+                if conf:
+                    player_done, detail = True, f"已确认 {conf.get('short') or ''}"
+                else:
+                    hint = self._player_hint()
+                    if hint.get("name") or hint.get("tag"):
+                        player_done = True
+                        detail = (f"按存档 {hint.get('name') or hint.get('tag')}"
+                                  "（说一句「我玩的是X」可锁定）")
+                    else:
+                        detail = "存档里没有玩家国名；说一句「我玩的是X」"
+            except Exception as exc:  # noqa: BLE001
+                detail = f"{type(exc).__name__}: {exc}"
+        steps.append({"key": "player", "label": "玩家国家", "done": player_done,
+                      "detail": detail, "required": True})
+
+        # ④ 全服版图（冷了或超过 30 分钟就强制重扫；带进度给面板：已读 x / 共 y 省）
+        map_done, detail, prog = False, "等游戏连接", None
+        if connected:
+            try:
+                # 与工具同一口径（max_stale=1800）：版图过期 = 工具会报「还在加载」，
+                # 这里就不能装作已完成（12-05 真机：进度条 100% 但工具说版图没好）
+                cm = live.control_map(peek_only=True, max_stale=1800.0) or {}
+                map_done = bool(cm.get("ok") and cm.get("prov_ctrl"))
+                if map_done:
+                    age = float(cm.get("age") or 0)
+                    detail = f"{len(cm['prov_ctrl'])} 省" + (f"，{int(age)} 秒前扫的" if age > 30 else "")
+                else:
+                    live.control_map_background(force=True)
+                    cp = live.control_map_progress()
+                    if cp.get("running") and cp.get("total"):
+                        prog = [int(cp.get("done") or 0), int(cp.get("total") or 0)]
+                        detail = f"扫描中：已读 {prog[0]} / {prog[1]} 省"
+                    else:
+                        detail = "首次扫描排队中（5–25 秒，看游戏是否在响应）"
+            except Exception as exc:  # noqa: BLE001
+                detail = f"{type(exc).__name__}: {exc}"
+        steps.append({"key": "map", "label": "全服版图", "done": map_done,
+                      "detail": detail, "progress": prog, "required": True})
+
+        # ⑤ 前线结构（0.16.13）：后台线程扫一遍全世界前线的归属——只对新句柄 id
+        #    每条 3 读，1642 条约 12 秒；进度「已看 x / y 条，我方 z 条」给面板。
+        #    扫完且我方 ≥1 条才算完成。面板每 2 秒来问，这里只读状态不起重活。
+        front_done, detail, prog = False, "等游戏、玩家国家与版图", None
+        if connected and player_done and map_done:
+            try:
+                fs = self._front_scan_state()
+                p = fs.get("progress") or {}
+                if fs.get("result") is not None:
+                    fronts = fs["result"]["fronts"]
+                    if fronts:
+                        n_sec = 0
+                        try:
+                            from . import frontdraw as _fd
+                            ed2 = _fd.EngineDraw(live)
+                            ag2 = ed2._ag()
+                            cfg2 = ed2._cfg()
+                            for f in fronts:
+                                try:
+                                    n_sec += int(ag2.d(f["front"] + cfg2["off_front_sec_count"]) or 0)
+                                except Exception:  # noqa: BLE001
+                                    pass
+                        except Exception:  # noqa: BLE001
+                            n_sec = 0
+                        front_done = True
+                        detail = (f"我方前线 {len(fronts)} 条、{n_sec} 个可画段；"
+                                  "读档后 2 分钟内画线仍会被稳定闸拦下")
+                    else:
+                        detail = "引擎还没给我方算出任何前线（读档后约 1–2 分钟）"
+                elif fs.get("error"):
+                    detail = f"前线扫描失败：{fs['error']}"
+                elif p:
+                    prog = [int(p.get("done") or 0), int(p.get("total") or 0)]
+                    detail = f"已看 {prog[0]} / {prog[1]} 条前线，我方 {int(p.get('ours') or 0)} 条"
+                else:
+                    detail = "前线扫描排队中"
+            except Exception as exc:  # noqa: BLE001
+                detail = f"{type(exc).__name__}: {exc}"
+        steps.append({"key": "fronts", "label": "前线结构", "done": front_done,
+                      "detail": detail, "progress": prog, "required": True})
+
+        req = [s for s in steps if s["required"]]
+        done_n = sum(1 for s in req if s["done"])
+        percent = int(round(100.0 * done_n / max(1, len(req))))
+        nxt = next((s["label"] for s in req if not s["done"]), "")
+        out = {"ready": done_n == len(req), "percent": percent,
+               "summary": ("就绪，可以用了" if done_n == len(req)
+                           else f"加载中 {percent}%：等「{nxt}」"),
+               "steps": steps}
+        self._readiness_cache = (now, out)
+        return dict(out)
+
+    _trace("3.9c2c readiness 装饰前")
+    @plugin_entry(
+        id="readiness",
+        name="就绪进度",
+        description=("给游戏面板用：本局插件数据加载进度（游戏连接/存档解析/玩家国家/"
+                     "全服版图/前线结构），全部完成前工具会报「还在加载」。"
+                     "版图冷时顺带强制起一次预热扫描。"),
+        input_schema={"type": "object", "properties": {},
+                      "additionalProperties": False},
+    )
+    async def entry_readiness(self, **_):
+        return Ok(await asyncio.to_thread(self._readiness))
+    @plugin_entry(
+        id="recent_log",
+        name="最近日志",
+        description="给游戏面板用：advisor.log 的最后 N 行（猫娘调了哪些工具、插件反馈了什么）。",
+        input_schema={
+            "type": "object",
+            "properties": {"tail": {"type": "integer",
+                                    "description": "返回最后几行，默认 40"}},
+            "additionalProperties": False,
+        },
+    )
+    async def entry_recent_log(self, tail: int = 40, **_):
+        def build():
+            lg = Path(config.data_dir()) / "advisor.log"
+            info = {"path": str(lg), "exists": lg.exists()}
+            try:
+                lines = lg.read_text(encoding="utf8",
+                                     errors="ignore").splitlines()
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": True, "lines": [], "info": {
+                    **info, "error": f"{type(exc).__name__}: {exc}"}}
+            n = max(10, min(int(tail or 40), 300))
+            return {"ok": True, "lines": lines[-n:], "info": info}
         return Ok(await asyncio.to_thread(build))
 
     _trace("3.9c2c draw_front 装饰前")

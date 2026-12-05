@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 import traceback
@@ -263,6 +264,25 @@ class SaveWatcher(threading.Thread):
             save_version=head.get("version_num", ""),
             save_age_days=head.get("age_days", -1),
         )
+        # 0.15.11：同一局的大存档自动存盘很频繁（61MB 解析 >30s 会撞宿主
+        # 看门狗：被杀→重启→再解析，永远卡 20%——真机踩案 12-02 21:4x，
+        # 每 2 分钟重启一次的根源）。玩家与开局日期都一致 = 同一局，
+        # 10 分钟内解析过就不再重解析：现存的 state_cache 继续可用，
+        # 工具/编排读的都是它。
+        try:
+            old = json.loads((self._data_dir / "state_cache.json")
+                             .read_text(encoding="utf8"))
+            old_meta = old.get("meta") or {}
+            old_player = str(old_meta.get("player") or "")
+            old_at = float(old_meta.get("parsed_at") or 0)
+        except Exception:  # noqa: BLE001 没有旧缓存就正常走解析
+            old_player, old_at = "", 0.0
+        if (old_player and old_player == str(head.get("player") or "")
+                and time.time() - old_at < 600
+                and (self._data_dir / "state_cache.json").exists()):
+            self._set(state="ready", save_file=str(save_file),
+                      save_player=str(head.get("player") or ""))
+            return
         started = time.perf_counter()
         try:
             # 按**存档**版本先挑对数据目录。老流程是"先随便挑一个解析完再换"，

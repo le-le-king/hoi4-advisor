@@ -497,6 +497,14 @@ class Commander:
             out["error"] = f"{type(exc).__name__}: {exc}"
         return out
 
+    def reset_ledger(self) -> None:
+        """0.15.11：清空接管账本（插件重启即重载——账本是一次性的）。
+
+        用户产品决策（2026-12-02）：每次重启插件/宿主，接管表都从空开始，
+        师的指挥权不跨会话延续。 """
+        self._write_state({})
+        self._log("接管账本已清空（重启初始化）")
+
     def release(self, restore: bool = False, player_addr: int = 0) -> dict:
         """交回指挥权。restore=True 时把师调回接管时记下的原省。"""
         st = self._read_state()

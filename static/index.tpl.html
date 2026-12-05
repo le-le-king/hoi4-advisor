@@ -4,15 +4,17 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>世界资料库 · 钢四参谋</title>
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=16">
 </head>
 <body>
 <div class="shell">
 
   <div class="head">
     <h1>世界资料库<span id="build-tag" style="font-size:11px;color:#98a2b3;font-weight:400;margin-left:8px">v0.13.2</span>
+      <span id="ready-badge" class="ready-badge off" title="本局插件数据加载进度：游戏连接 → 存档解析 → 玩家国家 → 全服版图 → 前线结构。全部完成前，猫娘调工具会报「还在加载」。">● 加载中 0%</span>
       <button class="ghost" id="nav-game" style="float:right;font-size:13px">游戏面板</button></h1>
     <p>让她认识你这局游戏的地图：多少省、多少州、都叫什么名字。</p>
+    <div class="ready-bar" id="ready-bar" title=""><div id="ready-fill"></div></div>
   </div>
 
   <!-- 走过来的步骤能点回去（0.12.6）：没到过的点不响应，免得跳过门槛 -->
@@ -30,9 +32,11 @@
 
   <!-- ══════════ 第 0 步：开始（先世界，后存档） ══════════ -->
   <section class="card" id="s0">
-    <h2>先读世界，再选存档</h2>
+    <h2>启动游戏：一条进度条跑到底</h2>
     <p class="hint">顺序跟你在游戏里做的事一样：<b>先在启动器把 mod 挑好</b> → 我读一遍这张地图
-      （省、州、国名）→ <b>再选这局要用的存档</b>启动。世界没读之前，存档先不让选。</p>
+      （省、州、国名）→ <b>再选这局要用的存档</b> → 点「启动游戏」。
+      点下去之后<b>同一条进度条</b>会依次跑完：读存档 → 连游戏 → 认玩家国家 → 扫全服版图 → 算前线，
+      <b>全部打勾才说「现在可以用了」</b>；在那之前猫娘调工具会被告知「还在加载」。世界没读之前，存档先不让选。</p>
 
     <div class="row"><span class="k">游戏</span><span class="v" id="s0-game">正在找…</span></div>
 
@@ -92,7 +96,7 @@
       <button id="s0-refresh" class="ghost">刷新存档列表</button>
       <button id="s0-worlds" class="ghost">去我的资料库</button>
       <button id="s0-parse" disabled>解析这份存档</button>
-      <button id="s0-go" class="primary" disabled>开始启动</button>
+      <button id="s0-go" class="primary" disabled>启动游戏</button>
     </div>
   </section>
 
@@ -292,6 +296,10 @@
     </div>
 
     <div id="s6-table" style="margin-top:12px;max-height:420px;overflow:auto"></div>
+
+    <h2 style="margin-top:14px;font-size:15px">插件日志（实时）</h2>
+    <p class="hint">猫娘调了哪些工具、插件回了什么，都在这里实时滚动。</p>
+    <pre id="s6-log" style="background:#0b1020;color:#cfe1ff;font-size:12px;line-height:1.5;padding:10px;border-radius:8px;max-height:300px;overflow:auto;white-space:pre-wrap;word-break:break-all">读取中…</pre>
   </section>
 
   <div class="foot">资料库只存游戏自己的公开数据（地图、州、国名），不碰存档，也不改游戏文件。</div>
@@ -299,6 +307,6 @@
 
 <div class="toast" id="toast"></div>
 
-<script src="app.js?v=3"></script>
+<script src="app.js?v=16"></script>
 </body>
 </html>

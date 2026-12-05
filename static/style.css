@@ -285,3 +285,31 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .warntext { color: #92400e; }
 button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
 button.primary:disabled { opacity: .5; }
+
+/* ── 0.16.8 就绪进度（面板顶部徽标 + 游戏面板进度块） ── */
+.ready-badge { display: inline-block; font-size: 11.5px; font-weight: 500; padding: 2px 9px; border-radius: 999px; margin-left: 10px; vertical-align: middle; line-height: 1.6; }
+.ready-badge.off { background: rgba(245, 158, 11, .14); color: #b45309; }
+.ready-badge.ok { background: rgba(34, 197, 94, .16); color: #15803d; }
+.ready-bar { height: 5px; border-radius: 4px; background: #e5e7eb; overflow: hidden; margin: 8px 0 2px; }
+.ready-bar.big { height: 10px; margin: 10px 0 8px; }
+.ready-bar > div { height: 100%; width: 0%; border-radius: 4px; background: linear-gradient(90deg, #6366f1, #22c55e); transition: width .45s ease; }
+.ready-box { background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; padding: 10px 14px; margin: 4px 0 14px; }
+.ready-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ready-summary { font-size: 12.5px; color: #4b5563; }
+.ready-steps { font-size: 12px; line-height: 1.8; color: #6b7280; }
+.ready-steps .st { display: inline-block; min-width: 22px; }
+.ready-steps .done { color: #15803d; }
+.ready-steps .wait { color: #b45309; }
+.ready-steps .detail { color: #9ca3af; margin-left: 6px; }
+
+/* ── 0.16.13 启动清单：每项自己的进度条 + 已完成/一共 ── */
+.donelist li.ck { display: grid; grid-template-columns: 18px 150px 1fr 110px; gap: 8px; align-items: center; padding: 5px 0; }
+.donelist li.ck.pending { color: #9ca3af; }
+.donelist li.ck.active { color: #4b5563; }
+.donelist li.ck.ok { color: #16a34a; }
+.ck-mark { text-align: center; }
+.ck-bar { height: 6px; border-radius: 4px; background: #e8ebf1; overflow: hidden; }
+.ck-bar > i { display: block; height: 100%; width: 0; border-radius: 4px; background: linear-gradient(90deg, #818cf8, #22c55e); transition: width .4s ease; }
+.donelist li.ck.pending .ck-bar > i { background: #cbd5e1; }
+.ck-cnt { font-size: 11.5px; text-align: right; white-space: nowrap; }
+.ck-detail { grid-column: 2 / 5; font-size: 11.5px; color: #9ca3af; line-height: 1.5; }

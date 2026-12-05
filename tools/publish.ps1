@@ -21,7 +21,8 @@ Set-Location $root
 # ── 找 gh ──────────────────────────────────────
 $gh = (Get-Command gh -ErrorAction SilentlyContinue).Source
 if (-not $gh) {
-    foreach ($c in @("Q:\neko开发\_tools\gh\extract\bin\gh.exe",
+    $devRoot = Split-Path -Parent (Split-Path -Parent $root)
+    foreach ($c in @((Join-Path $devRoot "_tools\gh\extract\bin\gh.exe"),
                      "$env:LOCALAPPDATA\Programs\gh\bin\gh.exe",
                      "$env:ProgramFiles\GitHub CLI\gh.exe")) {
         if (Test-Path $c) { $gh = $c; break }

@@ -427,6 +427,43 @@
           '<tbody>' + rows.join('') + '</tbody></table>'
         : '<div class="note">接管表是空的——对猫娘说「接管第X集团军」把师并进来。</div>';
     }
+    loadRecentLog().catch(function () {});
+  }
+
+  async function loadRecentLog() {
+    var box = $('s6-log');
+    if (!box) return;
+    try {
+      var r = await call('recent_log', { tail: 40 });
+      box.textContent = (r.lines || []).join('\n') || '（暂无日志）';
+      box.scrollTop = box.scrollHeight;
+    } catch (e) { /* 轮询失败静默，下一轮再试 */ }
+  }
+
+  // ── 就绪进度（0.16.8）：顶部徽标 + 游戏面板进度块，2 秒轮询 ──
+  // 五步（游戏连接/存档解析/玩家国家/全服版图/前线结构）全绿之前，
+  // 画线按钮是灰的——免得猫娘在数据没加载完时调工具报「没段/超时」。
+  var READY = { ready: false, percent: 0, summary: '', steps: [] };
+  function renderReady(r) {
+    if (r && typeof r === 'object') READY = r;
+    var pct = Math.max(0, Math.min(100, Number(READY.percent || 0)));
+    var ok = !!READY.ready;
+    var txt = ok ? '● 就绪，可以用了' : ('● 加载中 ' + pct + '%');
+    var badge = $('ready-badge');
+    if (badge) { badge.textContent = txt; badge.className = 'ready-badge ' + (ok ? 'ok' : 'off'); }
+    var fill = $('ready-fill'), bar = $('ready-bar');
+    if (fill) fill.style.width = pct + '%';
+    if (bar) bar.title = READY.summary || '';
+    var draw = $('s6-draw');
+    if (draw) {
+      draw.disabled = !ok;
+      draw.title = ok ? '' : (READY.summary || '还在加载');
+      draw.textContent = ok ? '画前线（自动编排）' : ('画前线（等加载 ' + pct + '%）');
+    }
+  }
+  async function loadReadiness() {
+    try { renderReady(await call('readiness', {})); }
+    catch (e) { /* 轮询失败静默，下一轮再试 */ }
   }
 
   function bind() {
@@ -516,7 +553,19 @@
       loadGameView().catch(function (e) { toast(e.message, 'err'); });
     };
     $('s6-back').onclick = function () { go(0); loadSaves(); };
+    // 日志窗口：游戏视图可见时每 3 秒轮询一次
+    setInterval(function () {
+      var s6 = $('s6');
+      if (s6 && !s6.classList.contains('hidden')) {
+        loadRecentLog().catch(function () {});
+      }
+    }, 3000);
+    // 就绪进度：顶部徽标任何视图都看得见，2 秒一刷
+    renderReady(READY);
+    loadReadiness().catch(function () {});
+    setInterval(function () { loadReadiness().catch(function () {}); }, 2000);
     $('s6-draw').onclick = async function () {
+      if (!READY.ready) { toast(READY.summary || '还在加载，等进度条走完再画', 'err'); return; }
       var t = (($('s6-target') || {}).value || '').trim();
       if (!t) { toast('填目标国名，比如「波兰」', 'err'); return; }
       var btn = $('s6-draw');
@@ -951,27 +1000,105 @@
     var wrap = $('s0-bar-wrap');
     if (!p.running && !p.ready && !p.error) { wrap.classList.add('hidden'); return; }
     wrap.classList.remove('hidden');
-    $('s0-bar').style.width = Math.max(0, Math.min(100, p.percent || 0)) + '%';
-    $('s0-phase').textContent = (p.phase || '') + '  ' +
-      Math.round(p.percent || 0) + '%';
-    $('s0-steps').innerHTML = (p.steps || []).map(function (s) {
-      return '<li class="' + (s.ok ? 'ok' : 'bad') + '">' +
-        (s.ok ? '✓ ' : '✗ ') + esc(s.name) +
-        (s.note ? ' <span class="mono">' + esc(s.note) + '</span>' : '') + '</li>';
-    }).join('');
+    // 0.16.12：一条进度条两半——前半段读存档（这里），后半段连游戏（renderStartPhase2）
+    var half = Math.max(0, Math.min(50, (p.percent || 0) / 2));
+    $('s0-bar').style.width = half + '%';
+    $('s0-phase').textContent = (p.phase || '读存档') + '  ' + Math.round(half) + '%' +
+      (p.ready ? '（存档接上，接着连游戏）' : '');
+    renderChecklist(p, READY);
     if (p.error) {
       $('s0-note').className = 'note err';
       $('s0-note').innerHTML = '<b>卡住了：</b>' + esc(p.error);
+      $('s0-go').disabled = false;
     } else if (p.ready) {
-      $('s0-note').className = 'note ok';
-      var ws = (p.warnings || []).map(esc).join('<br>');
-      $('s0-note').innerHTML = '<b>接上了。</b> ' + esc(p.save_label || '') +
-        (p.world ? '，世界数据 <span class="mono">' + esc(p.world) + '</span>' : '') +
-        (ws ? '<br><span class="warntext">' + ws + '</span>' : '');
+      $('s0-note').className = 'note';
+      $('s0-note').textContent = '存档接上了，正在连游戏…';
     } else {
       $('s0-note').className = 'note';
       $('s0-note').textContent = '正在启动…（读大存档要 30~60 秒，别关面板）';
     }
+  }
+
+  // ── 启动清单（0.16.13）：点「启动游戏」立刻把全部项目列出来（灰色待办），
+  //    每项自己的进度条 + 「已完成 / 一共多少」；启动键在跑的时候是灰的 ──
+  var CHECK_ITEMS = [
+    {k: 'world', label: '读世界（省 / 州 / 国名）'},
+    {k: 'save', label: '读存档'},
+    {k: 'game', label: '连游戏'},
+    {k: 'parse', label: '解析存档（兵力 / 编制）'},
+    {k: 'player', label: '认玩家国家'},
+    {k: 'map', label: '扫全服版图'},
+    {k: 'fronts', label: '算前线结构'}
+  ];
+  function ckRow(o) {
+    var pct = o.done ? 100 : Math.max(0, Math.min(100, o.pct || 0));
+    var cnt = o.done ? '✓ 完成' : (o.prog ? (o.prog[0] + ' / ' + o.prog[1]) : (o.pct != null ? Math.round(o.pct) + '%' : '— / —'));
+    return '<li class="ck ' + (o.done ? 'ok' : (o.active ? 'active' : 'pending')) + '" data-k="' + o.k + '">' +
+      '<span class="ck-mark">' + (o.done ? '✓' : (o.active ? '◎' : '○')) + '</span>' +
+      '<span class="ck-name">' + esc(o.label) + '</span>' +
+      '<span class="ck-bar"><i style="width:' + pct + '%"></i></span>' +
+      '<span class="ck-cnt">' + esc(cnt) + '</span>' +
+      (o.detail || o.sub && o.sub.length ? '<span class="ck-detail">' + esc(o.detail || '') +
+        (o.sub && o.sub.length ? '<br>' + o.sub.map(esc).join('<br>') : '') + '</span>' : '') +
+      '</li>';
+  }
+  function renderChecklist(startup, rd) {
+    var steps = $('s0-steps');
+    if (!steps) return;
+    startup = startup || S.startup || {};
+    var rows = [];
+    var aRunning = startup.running && !startup.ready;
+    rows.push(ckRow({k: 'world', label: CHECK_ITEMS[0].label, done: !!S.worldOk,
+      pct: S.worldOk ? 100 : 0, active: !S.worldOk && !aRunning,
+      detail: S.worldOk ? (S.game && S.game.dir ? '' : '') : '先读世界（找到游戏 → 选世界 → 读取）'}));
+    var savePct = startup.ready ? 100 : (startup.percent || 0) / 2;
+    rows.push(ckRow({k: 'save', label: CHECK_ITEMS[1].label, done: !!startup.ready,
+      pct: savePct, active: aRunning, detail: startup.error ? startup.error : (startup.phase || ''),
+      sub: (startup.steps || []).map(function (s) { return (s.ok ? '✓ ' : '✗ ') + s.name + (s.note ? ' ' + s.note : ''); })}));
+    var live = {game: 'p', parse: 's', player: 'pl', map: 'm', fronts: 'f'};
+    var rsteps = (rd && rd.steps) || [];
+    var anyActive = false;
+    CHECK_ITEMS.slice(2).forEach(function (it, i) {
+      var s = rsteps[i] || {label: it.label, done: false, detail: ''};
+      var active = !s.done && startup.ready && !anyActive && (i === 0 || (rsteps[i - 1] && rsteps[i - 1].done));
+      if (active) anyActive = true;
+      rows.push(ckRow({k: it.k, label: it.label, done: !!s.done, active: active,
+        prog: s.progress || null, detail: s.detail || ''}));
+    });
+    steps.innerHTML = rows.join('');
+  }
+
+  // ── 启动第二阶段：连游戏（0.16.12）──────────────────────────────
+  // 「启动游戏」一条进度条跑到底：前半段是读世界/存档（startup_progress），
+  // 后半段是连游戏五步（readiness：游戏连接 → 存档解析 → 玩家国家 → 全服版图 →
+  // 前线结构）。全绿之前不说「可以用了」。
+  var PHASE2_LABEL = {game: '游戏连接', save: '存档解析', player: '玩家国家', map: '全服版图', fronts: '前线结构'};
+
+  function renderStartPhase2(rd) {
+    var wrap = $('s0-bar-wrap');
+    if (wrap) wrap.classList.remove('hidden');
+    renderReady(rd);
+    var pct = Math.max(0, Math.min(100, Number(rd.percent || 0)));
+    var bar = $('s0-bar');
+    if (bar) bar.style.width = (50 + pct / 2) + '%';      // 前半段归读存档，后半段归连游戏
+    var ph = $('s0-phase');
+    if (ph) ph.textContent = (rd.ready ? '连游戏完成' : '连游戏：' + (rd.summary || ('加载中 ' + pct + '%'))) +
+      '  ' + Math.round(50 + pct / 2) + '%';
+    renderChecklist(S.startup || {ready: true, steps: []}, rd);
+  }
+
+  async function pollReadinessPhase(maxWaitMs) {
+    var t0 = Date.now();
+    var last = null;
+    while (maxWaitMs == null || Date.now() - t0 < maxWaitMs) {
+      try {
+        last = await call('readiness', {});
+        renderStartPhase2(last);
+        if (last.ready) return last;
+      } catch (e) { /* 轮询失败静默 */ }
+      await sleep(1000);
+    }
+    return last;
   }
 
   async function pollStart() {
@@ -981,32 +1108,57 @@
       try { p = await call('startup_progress'); } catch (e) { continue; }
       applyStart(p);
       if (!p.running) {
-        $('s0-go').disabled = false;
+        if (p.error) { $('s0-go').disabled = false; return; }
         if (p.ready) {
           S.ready = true;
           // 接上之后把资料库状态也刷一遍，再放她去用
           await loadSnapshot(undefined, true);
-          $('s0-note').innerHTML += '<br><br><b>现在可以用了。</b>' +
-            '去「我的资料库」看看，或者直接回聊天窗口下令。';
-          // 0.15.4：启动完成不再跳资料库/找游戏——直接进游戏视图
-          // （用户修过一次被构建覆盖的跳转，这次做进源码树）
-          go(6);
-          loadGameView().catch(function () {});
+          // 0.16.12：读存档只算一半——同一条进度条继续跑「连游戏」五步，
+          // 全绿才说可以用了。游戏没开就停在第一步等（最多 10 分钟）。
+          $('s0-note').className = 'note';
+          $('s0-note').textContent = '存档接上了，正在连游戏…（没开游戏的话进度条会停在「连游戏」等它）';
+          var rd = await pollReadinessPhase(10 * 60 * 1000);
+          $('s0-go').disabled = false;          // 跑完（或等超时）才允许再点
+          if (rd && rd.ready) {
+            $('s0-bar').style.width = '100%';
+            $('s0-phase').textContent = '全部就绪 100%';
+            $('s0-note').className = 'note ok';
+            $('s0-note').innerHTML = '<b>现在可以用了。</b> ' + esc(p.save_label || '') +
+              '。回聊天窗口直接下令，或者在这里看状态。';
+            // 0.15.4：启动完成直接进游戏视图
+            go(6);
+            loadGameView().catch(function () {});
+          } else if (rd) {
+            $('s0-note').className = 'note';
+            $('s0-note').textContent = (rd.summary || '连游戏还没完成') +
+              '。开好游戏后这里会自动接着跑；猫娘现在调工具会被告知「还在加载」。';
+          } else {
+            $('s0-note').className = 'note err';
+            $('s0-note').textContent = '连游戏状态读不到，刷新面板再试。';
+          }
           return;
         }
+        $('s0-go').disabled = false;
         return;
       }
     }
     $('s0-note').className = 'note err';
     $('s0-note').textContent = '等太久了，可能卡住了。';
+    $('s0-go').disabled = false;
   }
 
   async function startUp() {
     if (!S.worldOk) { toast('先把世界读完，再启动——顺序是世界 → 存档 → 启动'); return; }
     if (!S.save) return;
-    $('s0-go').disabled = true;
+    $('s0-go').disabled = true;                   // 0.16.13：跑的时候启动键是灰的
     $('s0-note').className = 'note';
     $('s0-note').textContent = '开始启动…';
+    // 0.16.13：点下去立刻把全部项目列出来（灰色待办），每项自己的进度条
+    S.startup = {running: true, ready: false, percent: 0, phase: '准备', steps: []};
+    $('s0-bar-wrap').classList.remove('hidden');
+    $('s0-bar').style.width = '0%';
+    $('s0-phase').textContent = '启动游戏 0%';
+    renderChecklist(S.startup, READY);
     try {
       await call('startup_run', {
         save_path: S.save,
@@ -1086,9 +1238,29 @@
         // 留下的红叉（比如 0.12.7 之前那句假的"缺 mod"），重开面板看见会以为又坏了
         S.ready = true;
         $('s0-note').className = 'note ok';
-        $('s0-note').innerHTML = '<b>已经接上了。</b> ' + esc(st.save_label || '') +
+        $('s0-note').innerHTML = '<b>存档已经接上了。</b> ' + esc(st.save_label || '') +
           (st.world ? '，世界数据 <span class="mono">' + esc(st.world) + '</span>' : '') +
           '<br><br>要换一局就在下面重新选一份存档。';
+        // 0.16.12：同一条进度条接着显示「连游戏」五步，全绿才说现在可以用了
+        S.startup = {ready: true, running: false, percent: 100,
+                     steps: (st.steps || []).filter(function (s) { return s.ok; })};
+        try {
+          var rd0 = await call('readiness', {});
+          renderStartPhase2(rd0);
+          if (rd0.ready) {
+            $('s0-note').innerHTML = '<b>现在可以用了。</b> ' + esc(st.save_label || '') +
+              '。回聊天窗口直接下令。';
+          } else {
+            $('s0-note').className = 'note';
+            $('s0-note').textContent = (rd0.summary || '连游戏还在加载') + '；这里会自动接着跑。';
+            pollReadinessPhase(10 * 60 * 1000).then(function (rd) {
+              if (rd && rd.ready) {
+                $('s0-note').className = 'note ok';
+                $('s0-note').innerHTML = '<b>现在可以用了。</b> ' + esc(st.save_label || '') + '。';
+              }
+            });
+          }
+        } catch (e) { /* readiness 问不到就只显示摘要 */ }
       } else if (st.running) {          // 上次没跑完（面板关了又开）
         applyStart(st);
         pollStart();

@@ -11,7 +11,7 @@
     插件（本模块）写心跳文件 → 宿主里打的一段小补丁每 700ms 看一眼 → 注销/恢复
 
 补丁在 `<游戏目录>/resources/app.asar` 的 `src/main/hotkey-manager.js` 里，
-用 `Q:/neko开发/_probe/patch_host_hotkey_guard.py` 打/还原。
+用仓库外的 `_probe/patch_host_hotkey_guard.py` 打/还原。
 
 ## 心跳协议（重要，防止热键被永久关掉）
 

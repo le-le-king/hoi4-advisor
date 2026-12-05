@@ -402,6 +402,7 @@ class LiveGame:
         self._army_countries_cache: tuple[float, int, int, dict] = (0.0, 0, 0, {})
         self._control_map_cache: tuple[float, int, int, dict] = (0.0, 0, 0, {})
         self._control_scan_failures = 0
+        self._ctl_progress: dict = {"done": 0, "total": 0, "running": False}
         # 0.9.13：全部国家的 (addr, short, full) 行。真机实测认一遍全世界
         # 406 国要 5~8 秒（每国两次字符串读），而 units_near 一次查询要认两遍
         # （先当国名试、再扫部队），8 秒超时形同虚设——地名查询全军覆没。
@@ -1310,10 +1311,20 @@ class LiveGame:
             self._log(f"控制图落盘失败：{type(exc).__name__}: {exc}")
 
     def _ctl_disk_adopt(self, disk: dict, pid: int, base: int) -> dict:
-        """把盘上的版图装回内存缓存，返回可直接用的结果字典。"""
+        """把盘上的版图装回内存缓存，返回可直接用的结果字典。
+
+        0.15.12：JSON 读回的键是字符串，统一归一化成 int——不然消费方
+        `prov_ctrl.get(省号)` 永远查不到（真机踩案 12-03：编排层判段全灭，
+        「没有共存段」）。"""
+        pc = {}
+        for k, v in (disk.get("prov_ctrl") or {}).items():
+            try:
+                pc[int(k)] = int(v)
+            except (TypeError, ValueError):
+                continue
         out = {"ok": True,
-               "total": len(disk.get("prov_ctrl") or {}),
-               "prov_ctrl": disk.get("prov_ctrl") or {},
+               "total": len(pc),
+               "prov_ctrl": pc,
                "counts": disk.get("counts") or {},
                "names": disk.get("names") or {},
                "skipped": int(disk.get("skipped") or 0),
@@ -1324,13 +1335,17 @@ class LiveGame:
         self._control_map_cache = (float(disk.get("stamp") or 0), pid, base, out)
         return out
 
-    def control_map_background(self) -> bool:
+    def control_map_background(self, force: bool = False) -> bool:
         """起一个后台线程刷新全服版图；已经在扫就别再起一个。
 
         工具不该为 8 秒的扫描干等。哨兵每 30 秒也会扫一次把缓存养热，
         这里只是工具第一次问、缓存还空时的补位。
+
+        ``force=True``（0.16.8）：本局**第一遍**版图不等工具让位——它是所有
+        前线/接壤工具的前置，用户开局就连着问时哨兵一直让位，首扫能拖到七分钟后
+        （12-05 真机），那之前每个工具都在报「没段/超时」。只给冷缓存用。
         """
-        if self.tool_active():
+        if self.tool_active() and not force:
             return False
         with self._ctl_bg_lock:
             if self._ctl_bg_running:
@@ -1339,7 +1354,7 @@ class LiveGame:
 
         def _run() -> None:
             try:
-                self.control_map()
+                self.control_map(force=force)
             finally:
                 with self._ctl_bg_lock:
                     self._ctl_bg_running = False
@@ -1348,7 +1363,7 @@ class LiveGame:
         return True
 
     def control_map(self, ttl: float = 45.0, peek_only: bool = False,
-                max_stale: float | None = None) -> dict:
+                max_stale: float | None = None, force: bool = False) -> dict:
         """全服：省号 → 控制国序号 + 各国控制省数 + 序号→国名。
 
         `CProvince+0x160` 是控制国 id（10.12 真机验证：13376 个省、277 个
@@ -1362,6 +1377,10 @@ class LiveGame:
         缓存按 `(游戏 pid, exe 基址)` 失效 —— 重开一局不会带着旧版图。
         扫描失败返回 `ok=False`，**不返回上一份缓存**，免得把旧局当现在。
         只读内存，不调用任何引擎函数。
+
+        ``force=True``：工具自己要在本次调用里扫一遍（接壤查询），但**不清**
+        tool 标记——标记清掉的那 20 多秒里前线哨兵也会趁机开扫，两边抢 DLL
+        命令锁，5 秒的扫描拖成 24 秒（12-05 真机超时复盘）。
         """
         empty = {"ok": False, "total": 0, "prov_ctrl": {}, "counts": {},
                  "names": {}, "skipped": 0, "elapsed": 0.0, "error": ""}
@@ -1415,7 +1434,7 @@ class LiveGame:
             return out
 
         with self._ctl_lock:
-            if self.tool_active():
+            if self.tool_active() and not force:
                 return yield_to_tool("扫描开始前")
             ag = self.connect()
             try:
@@ -1442,11 +1461,14 @@ class LiveGame:
 
                 def take(pid: int, cid: int) -> None:
                     nonlocal skipped
+                    self._ctl_progress["done"] += 1
                     if 0 < pid < 100000 and 0 < cid < 10000:
                         prov_ctrl[pid] = cid
                     else:
                         skipped += 1       # vtable 残留 / 海省等无主省
 
+                # 0.16.13：给面板进度条用——已读 / 一共多少省
+                self._ctl_progress = {"done": 0, "total": len(addrs), "running": True}
                 stride, runs, singles = _pool_runs(addrs)
                 batched = 0
                 for start, count in runs:
@@ -1534,7 +1556,12 @@ class LiveGame:
                 out["error"] = f"{type(exc).__name__}: {exc}"
                 return out
             finally:
+                self._ctl_progress["running"] = False
                 ag.close()
+
+    def control_map_progress(self) -> dict:
+        """全服版图扫描进度 {done, total, running}（0.16.13，面板进度条用）。"""
+        return dict(self._ctl_progress)
 
     def frontline(self, country: int, fast: bool = False) -> dict:
         """交火总览：省、这块地归谁、法理所有者、攻守双方，外加省内兵力。
@@ -1646,13 +1673,11 @@ class LiveGame:
             # tool_active 就"让位"，而工具自己又先点亮了 tool_active——
             # 结果就是谁都不扫，用户连问三次都是"还在后台扫"（0.13.2
             # 真机踩到）。接壤是用户亲口的地理题，值得自己扫一次
-            # （全服 ~15 秒，30 秒预算够）：先把让位标记清零让扫描放行，
-            # 扫完恢复保护（后面的名字表补读还要靠它）。
-            self.mark_tool(0.0)
-            try:
-                cm = self.control_map(peek_only=False)
-            finally:
-                self.mark_tool(25.0)
+            # （全服 ~15 秒，30 秒预算够）。0.16.7：用 force=True 直接扫，
+            # **不再清 tool 标记**——原来清标记的 20 多秒里前线哨兵也趁机
+            # 开扫，两边抢 DLL 命令锁，5 秒的扫描拖成 24 秒，12-05 真机
+            # 三次超时就是这么来的。
+            cm = self.control_map(peek_only=False, force=True)
             if not (cm.get("ok") and cm.get("prov_ctrl")
                     and cm.get("names")):
                 self.control_map_background()
@@ -1912,7 +1937,14 @@ class LiveGame:
             return None
         if not (0 < pcid < 10000):
             return None
-        return {pcid} | {cid for cid, nm in names.items() if nm in friendly}
+        out = {pcid}
+        for cid, nm in names.items():
+            if nm in friendly:
+                try:
+                    out.add(int(cid))       # 名表键偶有字符串（缓存读回），统一成 int
+                except (TypeError, ValueError):
+                    continue
+        return out
 
     def controlled_provs(self, player_addr: int,
                          provs: list[int]) -> set[int]:

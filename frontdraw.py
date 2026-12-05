@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import json
 import struct
+import threading
+import time
 from pathlib import Path
 
 from . import nekoagent
@@ -39,9 +41,33 @@ __all__ = ["DrawError", "EngineDraw", "handle_u64", "GROUP_TYPE", "FRONT_TYPE"]
 
 GROUP_TYPE = 53   # COrdersGroup 的 handle type（p299 实测）
 FRONT_TYPE = 66   # CFront 的 handle type（p299 实测）
+# 句柄管理器表（0.16.10，12-05 反汇编 0x1eae180）：type<100 的句柄走
+# `[0x322D510][type*8]` 指向的管理器；管理器 = 哈希表：+8 条目数组（0x18 字节/条：
+# +4 状态字节、+8 type、+0xC id、+0x10 对象指针）、+0x14 掩码（桶数-1）、+0x18 最大探测长度。
+# 一次整读就能枚举某类句柄的**全部**对象——scan_type 只扫 id 1..63，前线 id 实际到几百
+# （12-05 真机订单实例引用 66:758），「全世界只有 63 条前线」就是它截出来的。
+HANDLE_TABLE_PTR_RVA = 0x322D510
+HANDLE_ENTRY_SIZE = 0x18
+# COrderNewRootCommand ctor（0x15ced70）第 7 参落的字节：bool → 实例 +0x380。
+# 12-04 反汇编实证：CALL6 只传 6 参，这一槽是栈残留（真机读到 0xe6），非零会让
+# Execute 多做一次重算，画线结果随栈内容漂移。Post 前必须写 0（p354 真机：写 0 后
+# 四军实例几何全部正确）。
+OFF_CMD_FLAG = 0x68
+ORDER_INSTANCE_VT = 0x26053D8   # COrderInstance vtable RVA（RTTI 实测）
+INST_TYPE_FRONT = 2             # 实例类型 2 = 前线订单（0xc07830(group, 2)）
+EP_IDS = frozenset((3384, 9346, 6375, 9327, 3380, 3351, 11386, 9372))          # 柯尼斯堡/埃姆兰-马祖伦
+HOME_IDS = frozenset((11288, 9252, 11260, 9511, 3510, 6462, 3283, 11467, 479,
+                      9457, 9470, 9387, 444, 11478, 6236, 6590, 3583, 11316, 11343))  # 波美拉尼亚/西里西亚/奥斯特马克/摩拉维亚
 
 _MAX_HANDLE_ID = 0x40     # p299 scan 同款上界：两类对象的 id 都远小于这个
 _MISS_CUTOFF = 12         # 连续解析不到就停，id 是稠密分配的，别白跑 64 轮
+
+# 0.16.13：前线归属缓存改成**模块级**——每次工具调用都会 new 一个 EngineDraw，
+# 实例级缓存等于每次都重扫 1642 条前线（12 秒）。按 (pid, base) 共享，并加锁：
+# 后台线程在扫时工具线程等它扫完（DLL 命令本来也是串行的），不再各扫一遍。
+_FRONT_OWNER_CACHE: dict[tuple, dict[int, int]] = {}
+_FRONT_SCAN_LOCK = threading.Lock()
+_OUR_FRONTS_CACHE: dict[tuple, tuple[float, list]] = {}
 
 
 def _heap(x: int) -> bool:
@@ -183,6 +209,10 @@ class EngineDraw:
 
     def scan_type(self, ag: nekoagent.Agent, cfg: dict, htype: int) -> list[int]:
         """枚举某类 handle 的现存 id（返回 id 列表）。"""
+        ids = self.handle_ids(ag, htype)
+        if ids:
+            return ids
+        # 兜底：句柄表读不到（结构变了/假件）就按老办法逐个解析 id 1..63
         out: list[int] = []
         miss = 0
         for hid in range(1, _MAX_HANDLE_ID):
@@ -195,15 +225,63 @@ class EngineDraw:
                     break
         return out
 
+    # ── 句柄表直读（0.16.10）────────────────────────────────
+
+    def handle_entries(self, ag: nekoagent.Agent, htype: int) -> list[dict]:
+        """某类句柄的全部条目：[{id, obj}]，整读哈希表一次搞定；读不到返回 []。
+
+        真机核对（12-05 p363，pid 5252）：表**内联**在 base+0x322D510（lea 取址后直接按
+        type 索引，不是指针），66 类管理器 mask=0x7ff、maxprobe=13，条目 2061 个，
+        其中有状态的 66 类条目 ≥1603——全世界前线一千多条，老办法只看到 63。
+        """
+        try:
+            mgr = ag.q(ag.base + HANDLE_TABLE_PTR_RVA + htype * 8)
+            if not _heap(mgr):
+                return []
+            entries = ag.q(mgr + 8)
+            mask = ag.d(mgr + 0x14)
+            maxprobe = ag.d(mgr + 0x18) & 0xFF
+            if not _heap(entries) or mask <= 0 or mask > 0xFFFF:
+                return []
+            n = mask + 1 + maxprobe
+            raw = ag.read(entries, HANDLE_ENTRY_SIZE * n)
+            out: list[dict] = []
+            for i in range(len(raw) // HANDLE_ENTRY_SIZE):
+                base_i = i * HANDLE_ENTRY_SIZE
+                state = raw[base_i + 4]
+                typ, hid = struct.unpack_from("<II", raw, base_i + 8)
+                obj = struct.unpack_from("<Q", raw, base_i + 0x10)[0]
+                if state >= 1 and typ == htype and _heap(obj):
+                    out.append({"id": hid, "obj": obj})
+            out.sort(key=lambda e: e["id"])
+            return out
+        except Exception:  # noqa: BLE001 结构不符/读失败 → 调用方兜底
+            return []
+
+    def handle_ids(self, ag: nekoagent.Agent, htype: int) -> list[int]:
+        return [e["id"] for e in self.handle_entries(ag, htype)]
+
     def fronts(self) -> list[dict]:
-        """现役前线清单：66:id、段数、第一条合法段的下标。"""
+        """现役前线清单：66:id、段数（size）、第一条合法段的下标；含 ``obj``（对象指针，内部用）。
+
+        0.16.10：先整读句柄表拿全部 66 类对象（id 可到几百），读不到再退回逐 id 解析。
+        """
         ag = self._ag()
         cfg = self._cfg()
         rows: list[dict] = []
-        for hid in self.scan_type(ag, cfg, FRONT_TYPE):
-            front = self.resolve(ag, cfg, FRONT_TYPE, hid)
-            arr = ag.q(front + _rva(cfg, "off_front_sections"))
-            count = ag.d(front + _rva(cfg, "off_front_sec_count"))
+        ents = self.handle_entries(ag, FRONT_TYPE)
+        cands: list[tuple[int, int]] = [(e["id"], e["obj"]) for e in ents]
+        if not cands:
+            cands = [(hid, self.resolve(ag, cfg, FRONT_TYPE, hid))
+                     for hid in self.scan_type(ag, cfg, FRONT_TYPE)]
+        for hid, front in cands:
+            if not front or not _heap(front):
+                continue
+            try:
+                arr = ag.q(front + _rva(cfg, "off_front_sections"))
+                count = ag.d(front + _rva(cfg, "off_front_sec_count"))
+            except Exception:  # noqa: BLE001
+                arr, count = 0, 0
             if not _heap(arr):
                 arr, count = 0, 0
             first_ok = -1
@@ -216,13 +294,127 @@ class EngineDraw:
                     first_ok = i
                     break
             rows.append({"id": hid, "handle": f"{FRONT_TYPE}:{hid}",
-                         "sections": count, "first_ok": first_ok})
+                         "sections": count, "first_ok": first_ok, "obj": front})
+        rows.sort(key=lambda r: r["id"])
         return rows
 
     def groups(self) -> list[int]:
         """现役命令组清单（53:id）。哪个 id 对应哪个集团军，阶段 3 接。"""
         ag = self._ag()
         return self.scan_type(ag, self._cfg(), GROUP_TYPE)
+
+    # ── 我方阵营前线（0.16.8/0.16.10/0.16.13）：游戏前线工具显示的那份段清单，只留我方阵营参与的 ──
+
+    OFF_FRONT_SIDE_A = 0x28      # CFront+0x28 = 甲侧省份指针数组（+0x30 数量）；真机 400/400 首元素是 CProvince
+    OFF_PROV_CONTROLLER = 0x160  # CProvince+0x160 控制国序号（与全服控制图同一字段）
+
+    def front_owner(self, ag: nekoagent.Agent, front: int) -> int:
+        """前线甲侧第一个省的控制国序号（3 条读）；读不到返回 0。
+
+        12-05 真机（p368）：id 1–12 的前线首省控制者全是德国(1)，法国(2) 83 条、
+        意大利(5) 81 条……分布就是各国自己的边境前线集合，正是游戏前线工具
+        给选中集团军显示的那份清单。比「第一个段采样」少一半读，且不用控制图。
+        """
+        try:
+            arr = ag.q(front + self.OFF_FRONT_SIDE_A)
+            if not _heap(arr):
+                return 0
+            p0 = ag.q(arr)
+            if not _heap(p0):
+                return 0
+            return ag.d(p0 + self.OFF_PROV_CONTROLLER)
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def side_front_scan(self, ag: nekoagent.Agent, owners: set[int],
+                        progress: dict | None = None) -> dict:
+        """扫一遍全世界前线的归属，只对**新出现**的句柄 id 读 3 条，结果按 (pid, base) 缓存。
+
+        返回 {"fronts": [{id, front, owner}], "total": 活着的总数, "scanned": 已知归属数}；
+        进度写进 ``progress``（调用方传进来的 dict，面板线程边扫边读）和
+        ``self.front_scan_progress``：{"done", "total", "ours", "running"}。
+        真机（12-05 p370）：1642 条冷扫 12.5 秒，热扫 0.02 秒。
+        """
+        prog = progress if progress is not None else {}
+        prog.update({"done": 0, "total": 0, "ours": 0, "running": True})
+        self.front_scan_progress = prog
+        ents = self.handle_entries(ag, FRONT_TYPE)
+        key = (ag.pid, ag.base)
+        with _FRONT_SCAN_LOCK:            # 同一时刻只有一个扫描者；后来者等它扫完直接用缓存
+            known: dict[int, int] = dict(_FRONT_OWNER_CACHE.get(key, {}))
+            live = {e["id"]: e["obj"] for e in ents}
+            todo = [i for i in live if i not in known]
+            prog["total"] = len(todo)
+            for k, i in enumerate(todo):
+                known[i] = self.front_owner(ag, live[i])
+                prog["done"] = k + 1
+            known = {i: c for i, c in known.items() if i in live}
+            _FRONT_OWNER_CACHE[key] = known
+        fronts = [{"id": i, "front": live[i], "owner": c}
+                  for i, c in known.items() if c in owners]
+        fronts.sort(key=lambda r: r["id"])
+        prog.update({"ours": len(fronts), "running": False})
+        return {"fronts": fronts, "total": len(live), "scanned": len(known),
+                "progress": dict(prog)}
+
+    def our_fronts(self, ag: nekoagent.Agent, cfg: dict, owner_id,
+                   prov_ctrl: dict | None = None, max_id: int = 4096,
+                   ttl: float = 20.0) -> list[dict]:
+        """只列「我方阵营参与」的前线：[{id, front, sections}]，按 (pid, base, owner) 缓存 ttl 秒。
+
+        游戏里按「前线」键时引擎给玩家显示的可画段，就是 CFront/CFrontSection 这份
+        结构——这里读的是同一份数据，不自己算；只是把全世界一千多条前线里没有我方
+        参与的（AI 之间的边境）剔掉。
+
+        ``owner_id`` 可以是单个国序号，也可以是**集合**（我方 + 盟友 + 附庸，
+        ``live.friendly_country_ids``）——钢铁雄心4 的前线按阵营/战争算，盟友国境
+        同样是可画前线（12-05 用户指正）。
+
+        0.16.13：归属 = 前线甲侧首省的控制国（``side_front_scan``，新前线 3 条读、
+        已知 id 不重读）；句柄表读不到（假件/结构变了）才退回「逐段采样」老路。
+        """
+        owners: set[int] = set()
+        for o in (owner_id if isinstance(owner_id, (set, frozenset, list, tuple)) else [owner_id]):
+            try:
+                owners.add(int(o))
+            except (TypeError, ValueError):
+                continue      # 友邦表里混进来的非数字键（12-05 真机：'16'/'77'）直接丢
+        if not owners:
+            return []
+        key = (ag.pid, ag.base, tuple(sorted(owners)))
+        cache = _OUR_FRONTS_CACHE.get(key)
+        if cache and time.time() - cache[0] < ttl:
+            return list(cache[1])
+        out: list[dict] = []
+        if self.handle_entries(ag, FRONT_TYPE):
+            for row in self.side_front_scan(ag, owners)["fronts"]:
+                if row["id"] > max_id:
+                    continue
+                try:
+                    size = ag.d(row["front"] + cfg["off_front_sec_count"])
+                except Exception:  # noqa: BLE001
+                    size = 0
+                out.append({"id": row["id"], "front": row["front"], "sections": size})
+        else:
+            for row in self.fronts():
+                if row["id"] > max_id:
+                    continue
+                front = row["obj"]
+                size = int(row.get("sections") or 0)
+                if size <= 0:
+                    continue
+                try:
+                    sec = ag.q(front + cfg["off_front_sections"])
+                    sec = ag.q(sec) if _heap(sec) else 0
+                except Exception:  # noqa: BLE001
+                    continue
+                if not _heap(sec):
+                    continue
+                sample = self._first_province_id(ag, sec, 0x38)
+                if (not sample) or any((prov_ctrl or {}).get(p) in owners for p in sample):
+                    out.append({"id": row["id"], "front": front, "sections": size})
+        _OUR_FRONTS_CACHE[key] = (time.time(), list(out))
+        return out
 
     # ── 画线 ──────────────────────────────────
 
@@ -372,15 +564,113 @@ class EngineDraw:
 
     # ── 编排层 v0（0.14.8）：前线↔集团军 空间匹配 ─────────
 
-    def _front_scan(self, ag, cfg, front_addr: int,
-                    max_sections: int = 8) -> list[dict]:
-        """批量读前线段容器：[{idx, sid, provs}]（数组序 + 段 id + 全量省）。
+    PROV_VT_RVA = 0x25E6F08   # CProvince vtable（_front_scan / _container_provinces 用）
 
+    def _container_provinces(self, ag, sec: int, off: int, cap: int = 128) -> set[int]:
+        """段容器 → 省 id 集合（逐指针校验省虚表，遇到非省指针即停）。
+
+        0.16.6（12-04 静态逆向 + p350 实测）：段 ``+0x38`` = 我方省**唯一**名单
+        （订单几何就是它的切片），``+0x50`` = 边境省份对（我方/对方交替）。
+        段的身份只认 +0x38 的地名；+0x50 只用来判「与目标国共存」。
+        """
+        try:
+            cptr = ag.q(sec + off)
+        except Exception:  # noqa: BLE001
+            return set()
+        if not _heap(cptr):
+            return set()
+        prov_vt = ag.base + self.PROV_VT_RVA
+        out: set[int] = set()
+        step = 32
+        for start in range(0, cap, step):
+            n = min(step, cap - start)
+            try:
+                raw = ag.read(cptr + start * 8, 8 * n)
+            except Exception:  # noqa: BLE001
+                break
+            ptrs = struct.unpack("<" + "Q" * (len(raw) // 8), raw)
+            stop = False
+            for pp in ptrs:
+                if not pp or not _heap(pp):
+                    stop = True
+                    break
+                # 每省 2 条命令（虚表 + 省 id），不整读 0xB0（14 条）——
+                # 12-05 真机：整读让 59 条前线的普查要 17–25 秒，撞宿主看门狗；
+                # 假件/老代理没有 q/d 时退回整读
+                try:
+                    try:
+                        vt_ok = (ag.q(pp) == prov_vt)
+                        pid = ag.d(pp + 0xAC) if vt_ok else None
+                    except AttributeError:
+                        pr = ag.read(pp, 0xB0)
+                        vt_ok = struct.unpack("<Q", pr[:8])[0] == prov_vt
+                        pid = struct.unpack("<I", pr[0xAC:0xB0])[0] if vt_ok else None
+                    if not vt_ok:
+                        stop = True
+                        break
+                    out.add(pid)
+                except Exception:  # noqa: BLE001
+                    continue
+            if stop:
+                break
+        return out
+
+    def _first_province_id(self, ag, sec: int, off: int, sample: int = 6) -> list[int]:
+        """段容器前几个元素的省 id（≤ sample+2 条读）。给 _front_scan 的归属预筛用。
+
+        要采样而不是只看第一个：本土西长段的 +0x38 以斯洛伐克盟方省开头，
+        只看第一个会把我方段误筛掉（12-05 真机：border_sections 只剩东普鲁士段）。
+        """
+        try:
+            cptr = ag.q(sec + off)
+        except Exception:  # noqa: BLE001
+            return []
+        if not _heap(cptr):
+            return []
+        out: list[int] = []
+        try:
+            raw = ag.read(cptr, 8 * sample)
+        except Exception:  # noqa: BLE001
+            return out
+        prov_vt = ag.base + self.PROV_VT_RVA
+        for pp in struct.unpack("<" + "Q" * (len(raw) // 8), raw):
+            if not pp or not _heap(pp):
+                break
+            try:
+                # 每省 2 条命令（虚表 + 省 id），不整读 0xB0（14 条）；假件退回整读
+                try:
+                    vt_ok = (ag.q(pp) == prov_vt)
+                    pid = ag.d(pp + 0xAC) if vt_ok else None
+                except AttributeError:
+                    pr = ag.read(pp, 0xB0)
+                    vt_ok = struct.unpack("<Q", pr[:8])[0] == prov_vt
+                    pid = struct.unpack("<I", pr[0xAC:0xB0])[0] if vt_ok else None
+                if not vt_ok:
+                    break
+                out.append(pid)
+            except Exception:  # noqa: BLE001
+                continue
+        return out
+
+    def _front_scan(self, ag, cfg, front_addr: int,
+                    max_sections: int = 8, owner_filter=None,
+                    prov_ctrl: dict | None = None, border_cap: int = 12) -> list[dict]:
+        """批量读前线段容器：[{idx, sid, provs_our, provs}]。
+
+        ``provs_our`` = 段 +0x38（我方省唯一名单，身份只认它）；
+        ``provs`` = provs_our ∪ 段 +0x50（边境省份对，判「与目标国共存」用）。
         控制者判定走常驻控制图（control_map，整段快扫 1s 级），不在这里
         逐省读——0.15.5 的采样法有偏差（前 8 省恰好全德控就漏掉整条波
-        边境前线，2026-11-29 21:20 真机踩案）。"""
+        边境前线，2026-11-29 21:20 真机踩案）。
+        0.16.6 之前把两容器混读且各截 24 条，「德 N 省」数字是噪声（12-03
+        同一东普鲁士段读出 8 / 13），已按档案 §5-8 拆开。
+
+        ``owner_filter`` + ``prov_ctrl``（0.16.7）：全世界 60 多条前线、90 多个段，
+        全量读容器每段上百条 RD，宿主里跟面板/哨兵抢锁时 5 秒变 30 秒（12-05
+        真机 auto_deploy 两次撞看门狗）。给了归属过滤就先采样段 +0x38 前 6 个省看
+        归谁管（盟方省可能排在前面，所以不能只看第一个），一个我方省都没有的段直接跳过。
+        """
         out: list[dict] = []
-        prov_vt = ag.base + 0x25E6F08
         try:
             arr = ag.q(front_addr + cfg["off_front_sections"])
             count = ag.d(front_addr + cfg["off_front_sec_count"])
@@ -393,6 +683,9 @@ class EngineDraw:
         except Exception:  # noqa: BLE001
             return out
         secs = struct.unpack("<" + "Q" * min(count, max_sections), raw)
+        do_filter = bool(prov_ctrl) and owner_filter is not None
+        owners = (set(owner_filter) if isinstance(owner_filter, (set, frozenset, list, tuple))
+                  else {int(owner_filter)}) if do_filter else set()
         for idx, sec in enumerate(secs):
             if not _heap(sec):
                 continue
@@ -400,29 +693,17 @@ class EngineDraw:
                 sid = ag.d(sec + 0x10)
             except Exception:  # noqa: BLE001
                 continue
-            ent = {"idx": idx, "sid": sid, "provs": set()}
-            for off in (0x38, 0x50):
-                try:
-                    cptr = ag.q(sec + off)
-                except Exception:  # noqa: BLE001
+            if do_filter:
+                sample = self._first_province_id(ag, sec, 0x38)
+                # 采样里一个我方阵营的省都没有才跳过；读不到（空段/假件）就不筛，宁可多读不漏段
+                if sample and not any(prov_ctrl.get(p) in owners for p in sample):
                     continue
-                if not _heap(cptr):
-                    continue
-                try:
-                    buf = ag.read(cptr, 8 * 24)
-                except Exception:  # noqa: BLE001
-                    continue
-                for pp in struct.unpack("<24Q", buf):
-                    if not pp or not _heap(pp):
-                        continue
-                    try:
-                        pr = ag.read(pp, 0xB0)
-                    except Exception:  # noqa: BLE001
-                        continue
-                    vt = struct.unpack("<Q", pr[:8])[0]
-                    if vt == ag.base + 0x25E6F08:
-                        ent["provs"].add(struct.unpack("<I",
-                                                       pr[0xAC:0xB0])[0])
+            ent = {"idx": idx, "sid": sid,
+                   "provs_our": self._container_provinces(ag, sec, 0x38, 128)}
+            # +0x50 只用来认「对面是谁」，采样前 border_cap 个边境对即可（省读）
+            ent["provs"] = ent["provs_our"] | self._container_provinces(ag, sec, 0x50, border_cap)
+            # 段里对面的省：认敌国用（采样）
+            ent["provs_enemy"] = self._container_provinces(ag, sec, 0x50, border_cap) - ent["provs_our"]
             out.append(ent)
         return out
 
@@ -451,33 +732,63 @@ class EngineDraw:
         #    ——同一条前线的两个段各画各的订单、各带各的师名单。
         #    控制者走常驻控制图（全量、无采样偏差——0.15.5 的采样法把
         #    波西边境段整条漏掉，真机踩案 21:20）。
-        fronts = self.fronts()
-        ctrl = (self._live.control_map(max_stale=1800) or {})
+        # 0.15.10：控制图与后台扫描互相让位会「暂时读不到」——重试等待，
+        # 不再一次失败就放弃（真机踩案 21:42：两次让位后第三次才成）。
+        # 0.16.6：改 peek 版——非 peek 一见 tool_active 就让位，原来那 4×6 秒
+        # 重试其实是在等 tool 标记过期（白耗 24 秒）。peek 只读缓存，冷了就起后台扫。
+        ctrl = {}
+        for attempt in range(3):
+            ctrl = (self._live.control_map(peek_only=True, max_stale=1800.0) or {})
+            if ctrl.get("prov_ctrl"):
+                break
+            self._live.control_map_background(force=True)
+            if progress:
+                progress(f"等控制图扫描（第 {attempt + 1} 次）…")
+            # 0.16.7：最多等 2×3 秒。原来 4×6=24 秒是在等 tool 标记过期，现在
+            # 宿主里版图扫描本身就要 5–24 秒，干等必撞 30 秒看门狗（12-05 两次）
+            if attempt < 2:
+                time.sleep(3.0)
         prov_ctrl = ctrl.get("prov_ctrl") or {}
+        # 0.15.12：磁盘缓存读回的键是字符串——统一归一化成 int
+        try:
+            prov_ctrl = {int(k): int(v) for k, v in prov_ctrl.items()}
+        except (TypeError, ValueError):
+            pass
         if not prov_ctrl:
             raise DrawError(
                 "no_ctrl",
-                "控制图还没扫出来（控制者判定需要它）。",
-                "等面板/哨兵扫完一遍控制图再试。",
+                "控制图还没扫出来（控制者判定需要它）——面板顶部进度条第 4 步。",
+                "等进度条走完（首扫 5–25 秒）再试，或先跑 efronts 看清单。",
             )
+        # 0.16.8：只看「我方参与」的前线（游戏前线工具显示的那份段清单），
+        # 全世界 60 多条前线全读在宿主里会撞 30 秒看门狗
+        # 0.16.10：我方 = 自己 + 盟友 + 附庸（friendly_country_ids）；前线按阵营/战争算
+        friendly = {ger_id}
+        try:
+            f = self._live.friendly_country_ids(ag, country_addr)
+            if f:
+                friendly = set(f)
+        except Exception:  # noqa: BLE001 假件/缓存冷 → 只按自己算
+            pass
+        fronts = self.our_fronts(ag, cfg, friendly, prov_ctrl)
         sections_by_fi: dict[int, list[dict]] = {}
         total = len(fronts)
         for row_i, row in enumerate(fronts):
             if progress:
                 progress(f"识别前线 {row_i + 1}/{total}")
             fid = row["id"]
-            front = self.resolve(ag, cfg, 66, fid)
-            if not front:
-                continue
-            for ent in self._front_scan(ag, cfg, front):
-                g = sum(1 for p in ent["provs"]
-                        if prov_ctrl.get(p) == ger_id)
+            front = row["front"]
+            for ent in self._front_scan(ag, cfg, front, owner_filter=friendly,
+                                        prov_ctrl=prov_ctrl):
+                g = sum(1 for p in ent["provs_our"]
+                        if prov_ctrl.get(p) in friendly)
                 t = sum(1 for p in ent["provs"]
                         if prov_ctrl.get(p) == tgt_id)
                 if g and t:
                     sections_by_fi.setdefault(fid, []).append(
                         {"fi": fid, "idx": ent["idx"], "sid": ent["sid"],
-                         "provs": set(ent["provs"]), "ger": g, "tgt": t})
+                         "provs": set(ent["provs"]), "provs_our": set(ent["provs_our"]),
+                         "ger": g, "tgt": t})
         if not sections_by_fi:
             raise DrawError(
                 "no_front",
@@ -554,8 +865,8 @@ class EngineDraw:
             avail = []
             for fi, slist in sections_by_fi.items():
                 for s in slist:
-                    if (fi, s["idx"]) in used_s:
-                        continue
+                    # 0.15.11：段允许多个集团军共享（各画各的订单、各带各
+                    # 的师名单）——不再一条段只给一个军。
                     s["dist"] = bfs_dist(s)
                     avail.append((fi, s))
             best = None
@@ -593,27 +904,46 @@ class EngineDraw:
             front = self.resolve(ag, cfg, 66, fi)
             if front:
                 fresh = []
-                for ent in self._front_scan(ag, cfg, front):
-                    g = sum(1 for p in ent["provs"]
-                            if prov_ctrl.get(p) == ger_id)
+                for ent in self._front_scan(ag, cfg, front, owner_filter=friendly,
+                                            prov_ctrl=prov_ctrl):
+                    g = sum(1 for p in ent["provs_our"]
+                            if prov_ctrl.get(p) in friendly)
                     t = sum(1 for p in ent["provs"]
                             if prov_ctrl.get(p) == tgt_id)
                     if g and t:
                         fresh.append({"fi": fi, "idx": ent["idx"],
                                       "sid": ent["sid"],
-                                      "provs": set(ent["provs"])})
+                                      "provs": set(ent["provs"]),
+                                      "provs_our": set(ent["provs_our"])})
                 sections_by_fi[fi] = fresh
         unmatched = [a["name"] for a in armies if a["gid"] not in used_g]
+        # 0.16.4：sections 里的 provs/dist 是 set/dict（不可 JSON 序列化），
+        # 原样回传会让宿主序列化炸掉（真机踩案 12-03 05:48「序列化炸了」）
+        # ——只回传标量摘要。
+        safe_sections = {
+            fi: [{"idx": s["idx"], "sid": s["sid"],
+                  "ger": s.get("ger", 0), "tgt": s.get("tgt", 0)}
+                 for s in slist]
+            for fi, slist in sections_by_fi.items()}
         return {"ok": True, "drawn": drawn,
-                "sections": sections_by_fi, "rows": report_rows,
+                "sections": safe_sections, "rows": report_rows,
                 "unmatched_armies": unmatched}
 
     def draw(self, gi: int, fi: int, idx: int = -1, guard: bool = True,
-             country_addr: int = 0) -> dict:
+             country_addr: int = 0, section_hint: list[int] | None = None,
+             stability_check: bool = True) -> dict:
         """把前线 66:fi 的第 idx 段挂到命令组 53:gi（idx=-1 自动挑第一条合法段）。
 
         序列照抄 _p299_minimal.js 实弹成功的每一步，一步不省：
         解析 → 段预检 → 清零 0x80 → RootCtor → 命令头校验 → Post。
+
+        0.16.6：
+        - ``section_hint``（省 id 列表，来自 hoi4_border_sections 的「我方省id」）：
+          段身份只认省名单——引擎会重排段数组，光靠 idx 会画错段；给了 hint 就按
+          段 +0x38 名单与 hint 的重合度挑段（重合 <30% 且 <3 省视为没找到）。
+        - ``stability_check``：读档后引擎异步重建段结构约 1–2 分钟（档案 §9 实验 I），
+          画前对目标段 +0x38 名单两次读（隔 1.5 秒）不一致就拒绝（bad_section）。
+        - Post 前把 cmd+0x68（ctor 第 7 参，CALL6 传不到的栈残留）写 0（0.16.5）。
         """
         if guard:
             # 版本闸：偏移和 RVA 绑 1.16.9，exe 变了就只读不写
@@ -648,24 +978,60 @@ class EngineDraw:
             )
 
         # 段预检：[sec+0x18] -> 所属 CFront*，其 +0x10 低 dword 必须是 66
-        order = list(range(count)) if 0 <= idx < count else range(count)
-        section = 0
-        used_idx = -1
-        for i in order:
+        valid: list[tuple[int, int]] = []
+        for i in range(count):
             sec = ag.q(arr + i * 8)
             if not _heap(sec):
                 continue
             fobj = ag.q(sec + _rva(cfg, "off_section_front_ptr"))
             if _heap(fobj) and ag.d(fobj + _rva(cfg, "off_section_id")) == FRONT_TYPE:
-                section, used_idx = sec, i
-                break
-        if not section:
+                valid.append((i, sec))
+        if not valid:
             raise DrawError(
                 "bad_section",
                 f"前线 66:{fi} 的 {count} 个段里没有一条通过自洽校验"
                 "（段的所属前线指针为空或不指回 66）。",
                 "这条线可能是引擎正在重算的半成品，等几秒重试或换 fi。",
             )
+
+        our_by_idx: dict[int, set[int]] = {}
+        if section_hint:
+            hint = {int(p) for p in section_hint}
+            best_i, best_overlap = -1, 0
+            for i, sec in valid:
+                ours = self._container_provinces(ag, sec, 0x38, 128)
+                our_by_idx[i] = ours
+                ov = len(ours & hint)
+                if ov > best_overlap:
+                    best_i, best_overlap = i, ov
+            if best_i < 0 or (best_overlap < 3 and best_overlap < 0.3 * len(hint)):
+                raise DrawError(
+                    "bad_section",
+                    f"前线 66:{fi} 里没有一段的省名单对得上你给的省（最大重合 {best_overlap}）"
+                    "——引擎可能已重排/重建了段。",
+                    "重新调 hoi4_border_sections 取最新段清单再画。",
+                )
+            used_idx, section = best_i, dict(valid)[best_i]
+        else:
+            section = 0
+            used_idx = -1
+            order = [i for i, _ in valid if i == idx] + [i for i, _ in valid if i != idx]
+            pick = dict(valid)
+            for i in order:
+                section, used_idx = pick[i], i
+                break
+
+        # 结构稳定闸：段 +0x38 名单两次读（隔 1.5 秒）必须一致（读档后重建窗口）
+        our_ids: set[int] = our_by_idx.get(used_idx) or self._container_provinces(ag, section, 0x38, 128)
+        if stability_check and our_ids:
+            time.sleep(1.5)
+            again = self._container_provinces(ag, section, 0x38, 128)
+            if again != our_ids:
+                raise DrawError(
+                    "bad_section",
+                    "目标段的省名单 1.5 秒内变了——引擎正在重建前线结构（读档后 1–2 分钟内常见）。",
+                    "等 1–2 分钟再画；画前先用 hoi4_border_sections 确认段清单稳定。",
+                )
 
         rva_new = int((self._live._build() or {}).get("rva_new") or 0)
 
@@ -724,6 +1090,8 @@ class EngineDraw:
             )
         front_handle = ag.q(cmd + _rva(cfg, "off_cmd_group_ref") + 0x20)  # +0x50
         section_id = ag.d(cmd + _rva(cfg, "off_cmd_group_ref") + 0x28)    # +0x58
+        # 0.16.5：第 7 参归零（见 OFF_CMD_FLAG）——只写我们自己 malloc 的命令对象
+        ag.write(cmd + OFF_CMD_FLAG, b"\x00")
 
         # 入队。p299 的教训：Post 的 this 是会话对象；闸门只在命令执行瞬间关着，
         # 从窗口过程钩子（两条命令之间）投递与 p285 观测的语义一致。
@@ -739,4 +1107,67 @@ class EngineDraw:
             "front_handle": f"0x{front_handle:x}",
             "session": f"0x{session:x}",
             "divisions_assigned": len(div_armies),
+            "section_provinces": sorted(our_ids),
+            "section_matched_by": "province_hint" if section_hint else "index",
+            # 实例在下一 tick 才由 Execute 建出来：稍后用 instance_geometry() 读回判段
+            "verify_hint": "等游戏运行 ≥3 秒后调 hoi4_front_geometry(gi) 读实例判段",
         }
+
+    # ── 实例读回（0.16.5，12-04 静态逆向 + p354 真机）────────────
+
+    def instance_geometry(self, gi: int) -> dict:
+        """读命令组 53:gi 的前线订单实例，返回渲染几何落在哪段（判据不再靠人眼）。
+
+        Execute（0x15dd680）给组 new 一个 COrderInstance（0x3b8 字节，类型 2），
+        按段 id 用 CFront::GetSection（0xde8100）找段，把段 +0x38 省名单切片写进
+        inst+0x90（CPdxArray<int>，省 id）——渲染几何就是这份省 id 列表。
+        组内实例数组在 group+0x90（数量 group+0x9c）。
+        """
+        ag = self._ag()
+        cfg = self._cfg()
+        base = ag.base
+        group = self.resolve(ag, cfg, GROUP_TYPE, gi)
+        if not group:
+            raise DrawError("no_group", f"命令组 53:{gi} 不存在。", "先跑 groups() 看清单。")
+        try:
+            arr = ag.q(group + 0x90)
+            n = ag.d(group + 0x9c)
+        except Exception as exc:  # noqa: BLE001
+            raise DrawError("failed", f"读组 53:{gi} 的实例数组失败：{exc}") from None
+        if not _heap(arr) or n <= 0 or n > 64:
+            return {"ok": True, "group": f"{GROUP_TYPE}:{gi}", "instances": [],
+                    "front_geometry": "none"}
+        rows: list[dict] = []
+        for i in range(n):
+            try:
+                inst = ag.q(arr + i * 8)
+            except Exception:  # noqa: BLE001
+                continue
+            if not _heap(inst) or ag.q(inst) != base + ORDER_INSTANCE_VT:
+                continue
+            try:
+                typ = ag.d(inst + 0x40)
+                fh = ag.q(inst + 0x278)
+                sid = ag.d(inst + 0x280)
+                a, b = ag.d(inst + 0x284), ag.d(inst + 0x288)
+                flag = ag.d(inst + 0x380) & 0xFF
+                data = ag.q(inst + 0x90)
+                size = ag.d(inst + 0x9c)
+                ids: list[int] = []
+                if _heap(data) and 0 < size <= 4096:
+                    ids = list(struct.unpack("<" + "i" * size, ag.read(data, 4 * size)))
+            except Exception:  # noqa: BLE001
+                continue
+            ep = sum(1 for p in ids if p in EP_IDS)
+            hm = sum(1 for p in ids if p in HOME_IDS)
+            where = ("east_prussia" if ep and not hm else
+                     "home_west" if hm and not ep else
+                     "empty" if not ids else "mixed")
+            rows.append({"index": i, "type": typ,
+                         "front": f"{fh & 0xFFFFFFFF}:{fh >> 32}" if fh else "",
+                         "section_id": sid, "range": [a, b], "flag": flag,
+                         "provinces": len(ids), "east_prussia": ep, "home_west": hm,
+                         "geometry": where})
+        fronts = [r for r in rows if r["type"] == INST_TYPE_FRONT and r["geometry"] != "empty"]
+        return {"ok": True, "group": f"{GROUP_TYPE}:{gi}", "instances": rows,
+                "front_geometry": fronts[-1]["geometry"] if fronts else "none"}

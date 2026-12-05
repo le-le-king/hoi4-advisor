@@ -120,6 +120,15 @@ class FrontWatch:
         # g_cmd_lock 把每条命令都串行了，两边一起跑会把工具排队到 30 秒超时。
         # 漏一轮（30 秒）比把查询挤爆划算，下一轮补上。
         if live.tool_active():
+            # 0.16.8：本局第一遍版图不等工具——缓存冷（这个 pid 还没扫过）就强制
+            # 起一次后台扫描。12-05 真机：用户开局连着问，这里每轮都让位，首扫拖到
+            # 7 分钟后，期间 border_sections 只能报「无段」、接壤查询内联扫撞 30 秒。
+            try:
+                cm = live.control_map(peek_only=True, max_stale=1e9) or {}
+                if not (cm.get("ok") and cm.get("prov_ctrl")):
+                    live.control_map_background(force=True)
+            except Exception:  # noqa: BLE001 预热失败不影响哨兵
+                pass
             return
         # 0.9.14：先养「省→师分布」常驻表，再管别的。这张表不等"确认玩哪国"
         # ——"哪个省有哪些师"跟玩家身份无关，units_near/army_positions/局势
