@@ -59,7 +59,8 @@ from ctypes import wintypes
 from pathlib import Path
 
 from . import asr as asr_mod
-from . import gameguard, hostroute, mic as mic_mod, nekohost, voiceorder
+from . import gameguard, hostroute, nekohost, voiceorder
+from . import mic as mic_mod
 from .overlay import GameOverlay
 
 __all__ = ["PushToTalk", "VK_NAMES", "parse_vk"]

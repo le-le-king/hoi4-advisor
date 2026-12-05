@@ -48,9 +48,9 @@ from pathlib import Path
 from typing import Any
 
 try:  # 包内正常路径
-    from .pdx_parser import Multi, PdxParseError, _flatten, _put
+    from .pdx_parser import PdxParseError, _flatten, _put
 except ImportError:  # 探针直接按文件加载时
-    from pdx_parser import Multi, PdxParseError, _flatten, _put
+    from pdx_parser import PdxParseError, _flatten, _put
 
 __all__ = [
     "parse_binary", "load_binary", "decode_date", "encode_date",

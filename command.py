@@ -622,8 +622,13 @@ class Commander:
         units, dist, adj = obs["units"], obs["dist"], obs["adj"]
         addr_short = obs["addr_short"]
         mine_provs = {int(u["prov"]) for u in units}
-        short_of = lambda a: addr_short.get(int(a), "")
-        is_mine = lambda a: player_short and short_of(a) == player_short
+
+        def short_of(a) -> str:
+            return addr_short.get(int(a), "")
+
+        def is_mine(a) -> str:
+            return player_short and short_of(a) == player_short
+
         hostile = {str(e) for e in (enemies or ()) if e}
         friend = {str(a) for a in (allies or ()) if a}
 
@@ -708,7 +713,6 @@ class Commander:
         mine_all |= {int(a) for a, s in addr_short.items()
                      if player_short and s == player_short}
         enemy_names = self._live.enemy_names()
-        mine = {int(u["uid"]) for u in units}
 
         pos: dict[int, int] = {}
         for u in units:
@@ -1775,7 +1779,6 @@ class Commander:
         st["plan"] = plan
         self._write_state(st)
 
-        dist = None
         heads = "、".join(str(p) for p in pushed[:8]) or "（无）"
         note = (f"进攻线（目标 {target_p}）：**全线 {len(pushed)} 个省同时向前压**"
                 f"（{heads}）")

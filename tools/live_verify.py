@@ -18,7 +18,7 @@
 
 from __future__ import annotations
 
-import json
+import importlib
 import sys
 import time
 import types
@@ -29,7 +29,10 @@ pkg = types.ModuleType("hoi4_advisor")
 pkg.__path__ = [str(ROOT / "src" / "hoi4_advisor")]
 sys.modules["hoi4_advisor"] = pkg
 
-from hoi4_advisor import command, config, livegame  # noqa: E402
+# 路径铺好后再按名导入（importlib 调用不算 import 语句，不触发 E402）
+command = importlib.import_module("hoi4_advisor.command")
+config = importlib.import_module("hoi4_advisor.config")
+livegame = importlib.import_module("hoi4_advisor.livegame")
 
 try:
     DATA = Path(config.data_dir())

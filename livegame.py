@@ -1964,7 +1964,7 @@ class LiveGame:
         if not want:
             return set()
         try:
-            from .battleplan import RVA_GET_PROVINCE   # 懒导入，免循环
+            from .battleplan import RVA_GET_PROVINCE  # 懒导入，免循环
         except Exception:
             return set()
         with self._lock:
@@ -2792,12 +2792,10 @@ class LiveGame:
                     self._log("通行权判定跳过：读不到自己的国家序号，路线只按邻接算")
                 for src, units in by_prov.items():
                     full = self.find_path(src, dst, checker)
-                    via_sea = False
                     if not full and self._sea_link(src, dst):
                         # 陆路不通但两端都沿海：游戏里可以海运战略调动。
                         # 路径只写终点，让引擎自己排港口/装船（0.14.0）。
                         full = [src, dst]
-                        via_sea = True
                     if not full:
                         # 走不通：看看到底是哪国挡着，别只说"没有通路"
                         why = "没有陆地通路"

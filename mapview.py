@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 import math
 import time
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 __all__ = ["View", "from_two_points", "from_fit", "load", "save", "UI_TOP", "UI_BOTTOM"]

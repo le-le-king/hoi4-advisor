@@ -24,9 +24,55 @@
 # 开关：环境变量 `HOI4_TRACE` 指定文件路径才启用，不给就整段空转。
 # 早先这里写死过一台机器的绝对路径，发布版不能带这种私货。
 
+import asyncio
+import functools as _ft_probe
+import json
+import os
 import os as _os_probe
+import re
+import threading
+import time
 import time as _time_probe
+import traceback as _tb_probe
+from pathlib import Path
 
+from plugin.sdk.plugin import (
+    NekoPluginBase,
+    Ok,
+    lifecycle,
+    llm_tool,
+    neko_plugin,
+    plugin_entry,
+    ui,
+)
+
+from . import act_log, actions, config, livegame, logs, mapops, nekoagent, nekohost, prov_index, render, save_meta
+from . import asr as asr_mod
+from . import battleplan as battleplan_mod
+from . import cache as cache_mod
+from . import command as command_mod
+from . import frontwatch as frontwatch_mod
+from . import gameguard as gameguard_mod
+from . import hostroute as hostroute_mod
+from . import hotkeys as hotkeys_mod
+from . import mic as mic_mod
+from . import oob as oob_mod
+
+# 0.10.0 世界资料库：atlas 负责读游戏/mod 生成数据，panel 负责给 UI 供数据
+from . import panel as panel_mod
+from . import places as places_mod
+from . import ptt as ptt_mod
+from . import squads as squads_mod
+from . import voiceorder as voiceorder_mod
+from . import warscope as warscope_mod
+from . import zone as zone_mod
+
+# orders 是 0.4.x 的鼠标版划线，0.5.0 起已废弃（改走 battleplan），不再 import
+from .bridge import BridgeService
+from .ui import UiDriver, UiError
+from .watcher import SaveWatcher
+
+# ── 导入探针（11-09 定位硬崩用）：环境变量 HOI4_TRACE 指定文件路径才启用，不给就整段空转 ──
 _TRACE_PATH = _os_probe.environ.get("HOI4_TRACE", "")
 
 
@@ -40,38 +86,14 @@ def _trace(msg: str) -> None:
         pass
 
 
-_trace("0 模块开始 import")
-
-import asyncio
-import json
-import os
-import re
-import threading
-import time
-from pathlib import Path
-
-_trace("1 标准库 OK")
+_trace("模块 import 完成，开始类定义")
 
 # 画线编排的后台任务槽（0.15.5）：编排要读全服前线，几十秒起步，
 # 必须后台线程跑 + 面板轮询——放 entry 调用里会撞宿主 30 秒看门狗。
 _DEPLOY_JOB = {"running": False, "progress": "", "result": None, "error": ""}
 
-from plugin.sdk.plugin import (
-    NekoPluginBase,
-    Ok,
-    lifecycle,
-    llm_tool,
-    neko_plugin,
-    plugin_entry,
-    ui,
-)
-
-_trace("2 SDK OK")
-
 # 探针第二层：把真 SDK 的装饰器包一层，注册时异常直接落 traceback。
 # 硬杀（os._exit / C 层崩）则表现为"进入有、成功无、异常无"。
-import functools as _ft_probe
-import traceback as _tb_probe
 
 _llm_tool_raw = llm_tool
 _plugin_entry_raw = plugin_entry
@@ -155,24 +177,6 @@ def _gate(fn, entry_id: str):
             raise UiError(_GATE_TEXT)
         return fn(*a, **k)
     return _sgate
-
-from . import act_log, actions, cache as cache_mod, config, logs, render, save_meta
-from . import livegame, mapops, nekoagent, places as places_mod, prov_index, screen
-from . import battleplan as battleplan_mod
-
-# 0.10.0 世界资料库：atlas 负责读游戏/mod 生成数据，panel 负责给 UI 供数据
-from . import atlas as atlas_mod, panel as panel_mod
-from . import hotkeys as hotkeys_mod, squads as squads_mod
-from . import nekohost, mic as mic_mod, ptt as ptt_mod
-from . import asr as asr_mod, gameguard as gameguard_mod
-from . import hostroute as hostroute_mod, voiceorder as voiceorder_mod
-from . import frontwatch as frontwatch_mod
-from . import oob as oob_mod, localisation as loc_mod, warscope as warscope_mod
-from . import zone as zone_mod, command as command_mod
-# orders 是 0.4.x 的鼠标版划线，0.5.0 起已废弃（改走 battleplan），不再 import
-from .bridge import BridgeService
-from .ui import UiDriver, UiError
-from .watcher import SaveWatcher
 
 _trace("3 子模块 OK，开始类定义")
 
@@ -261,13 +265,11 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             # 0.16.0：语音依赖自举——宿主用哪个解释器跑插件，缺
             # sherpa_onnx 就装进**它自己**（后台，不拦启动）。
             def _ensure_asr_dep():
+                import importlib.util as _ilu  # noqa: PLC0415
                 import subprocess  # noqa: PLC0415
                 import sys as _sys  # noqa: PLC0415
-                try:
-                    import sherpa_onnx  # noqa: F401
+                if _ilu.find_spec("sherpa_onnx") is not None:
                     return
-                except Exception:  # noqa: BLE001
-                    pass
                 subprocess.run(
                     [_sys.executable, "-m", "pip", "install", "sherpa_onnx",
                      "-i", "https://mirrors.aliyun.com/pypi/simple/",
@@ -1910,7 +1912,6 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         return zone_mod.Zone(config.data_dir(), game_dir=game_dir or None)
 
     def _commander(self):
-        from . import command as command_mod
         return command_mod.Commander(self._live(), config.data_dir(),
                                      log=lambda m: logs.write(config.data_dir(), m))
 
@@ -2083,7 +2084,6 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                                 gi: int = 0, fi: int = 0, idx: int = -1,
                                 section_hint: str = ""):
         """接管/观察/守线/推进/交回。"""
-        from . import command as command_mod
 
         action, army, line, country = _s(action), _s(army), _s(line), _s(country)
         target = _s(target)
@@ -3683,7 +3683,6 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             from .frontdraw import _heap
             ed = _fd.EngineDraw(live)
             ag = ed._ag()
-            cfg = ed._cfg()
             army_vt = int(live._vt("CArmy")) + ag.base
             ddata = ag.q(player["addr"] + 0x2F8)
             dsize = ag.d(player["addr"] + 0x304)
@@ -4181,7 +4180,6 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             # cur==want 时 gate 互相印证查不出来）。自愈：清缓存确认 +
             # 本次调用回落存档玩家国。真机踩案：07:20 误确认波兰写进缓存，
             # 08:39「包围波兰」时拿波兰国对象对德国名册，75 师全对不上。
-            corrected_note = ""
             if livegame.confirm_cache_dirty(cur_name, save_name):
                 try:
                     live.invalidate_confirmed()
@@ -4192,12 +4190,10 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 allow = True
                 info = await asyncio.to_thread(
                     live.locate, hint["tag"], want, 0, False)
-                corrected_note = ("检测到上次的玩家国确认有误（缓存残留"
-                                  "「波兰」），已纠正回存档玩家国。")
                 self._log(f"确认缓存自愈：脏确认已清，回落存档玩家国 {want}")
             try:
-                from . import logs as _logs
                 from . import config as _config
+                from . import logs as _logs
                 _logs.write(_config.data_dir(),
                             f"玩家国确认守门：cur={cur_name or '（无）'} "
                             f"want={want} 与存档一致={same_as_save} "
@@ -4316,7 +4312,6 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         if (unit_spec or "").strip():
             # 微操：她点名要动的是**哪几个师**（番号/兵种/uid）。
             # 以前只能按"出发地"整省抓，想单独把一个师绕出去做包围做不到。
-            from . import command as command_mod
             _picked = command_mod.pick_from(
                 unit_spec, group, command_mod.load_unit_names(config.data_dir()))
             if not _picked["units"]:

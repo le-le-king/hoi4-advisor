@@ -20,7 +20,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .pdx_parser import Multi, as_list, get_float, get_int, get_str, load_save
+from .pdx_parser import as_list, get_float, get_int, get_str, load_save
 
 __all__ = ["SaveState", "load_state", "format_date", "scan_cores"]
 
@@ -751,8 +751,6 @@ class SaveState:
         """
         out: list[dict] = []
         player = snap.get("player") or {}
-        tag = self.player_tag
-        label = self.country_names().get(tag, tag)
 
         foreign = snap.get("foreign_on_soil") or {}
         for who, n in foreign.items():

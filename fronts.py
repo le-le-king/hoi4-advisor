@@ -36,7 +36,7 @@ def ports() -> dict[int, int]:
 
 INF = 1 << 30
 
-__all__ = ["split_fronts", "plan", "draw"]
+__all__ = ["split_fronts", "draw"]
 
 
 def split_fronts(positions: dict, adj: dict) -> list[list[int]]:
@@ -215,58 +215,6 @@ def _units_by_prov(cmd, player_addr, player_short=""):
     for u in obs["units"]:
         by[int(u["prov"])] = by.get(int(u["prov"]), 0) + 1
     return obs, by
-
-
-def plan(cmd, player_addr, target: str, provinces=None) -> dict:
-    """某国与我国控制区之间有几条前线、每条多少省、缺多少师、最近的可派师。"""
-    em = cmd._live.encircle_map(player_addr, target)
-    br = em["br"]
-    if br.get("pending"):
-        return {"ok": False, "pending": True,
-                "note": br.get("note") or "版图正在扫。"}
-    if not br.get("ok"):
-        return {"ok": False, "note": br.get("note") or "查不到这个国家。"}
-    positions = dict(em.get("positions") or {})
-    if not br.get("rows") or not positions:
-        return {"ok": False, "note": br.get("note") or "跟我们不接壤。"}
-    if provinces:
-        want = {int(p) for p in provinces}
-        positions = {p: e for p, e in positions.items() if p in want}
-        if not positions:
-            return {"ok": False, "note": "点名的那些省不在边境线上。"}
-    adj, ctrl = em["adj"] or {}, em["ctrl"] or {}
-    pass_cids = em["pass_cids"] or set()
-    obs, by = _units_by_prov(cmd, player_addr)
-    # 占位 = 我方**任何**师站着（含别的集团军）；by 只统计接管表里的师
-    up = em.get("up") or {}
-    up_short = em.get("up_short") or {}
-    mine_names = set()
-    try:
-        mine_names |= set(cmd._live._friendly_names() or ())
-    except Exception:  # noqa: BLE001
-        pass
-
-    def held(p: int) -> bool:
-        if int((up.get(int(p)) or {}).get(int(player_addr), 0)) > 0:
-            return True
-        return any(up_short.get(int(a)) in mine_names
-                   for a in (up.get(int(p)) or {}))
-
-    fronts = []
-    for i, comp in enumerate(groups):
-        hot = sum(1 for p in comp if positions[p].get("hot"))
-        ours = sum(1 for p in comp if held(p))
-        mine_tbl = sum(by.get(p, 0) for p in comp)
-        gaps = [p for p in comp if not held(p)]
-        d, fromp = nearest.get(i, (-1, 0))
-        fronts.append({"idx": i + 1, "provs": comp, "size": len(comp),
-                       "hot": hot, "ours": ours, "mine_tbl": mine_tbl,
-                       "gaps": gaps,
-                       "need": len(comp), "short": max(0, len(comp) - ours),
-                       "nearest_hops": d, "nearest_from": fromp})
-    return {"ok": True, "target": br.get("target"),
-            "positions": len(em["positions"]), "fronts": fronts,
-            "units": len(obs["units"]), "em": em}
 
 
 def draw(cmd, player_addr, target: str, front=0, units_limit: int = 0,

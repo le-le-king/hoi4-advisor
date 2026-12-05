@@ -36,7 +36,9 @@ from __future__ import annotations
 import threading
 import time
 
-from . import cache as cache_mod, livegame, mapview, nekoagent, prov_index, squads as squads_mod
+from . import cache as cache_mod
+from . import livegame, mapview, nekoagent, prov_index
+from . import squads as squads_mod
 
 __all__ = ["HotkeyWatch"]
 

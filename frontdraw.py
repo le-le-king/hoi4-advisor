@@ -537,7 +537,6 @@ class EngineDraw:
         if not _heap(char_obj):
             raise DrawError("no_generals", "选中的将领元素不是堆对象。",
                             "换个 leader_index。")
-        ghandle = ag.q(char_obj + 0x10)
         session = self.session_addr(ag, cfg)
         rva_new = int((self._live._build() or {}).get("rva_new") or 0)
         cmd = ag.malloc(_rva(cfg, "cmd_alloc"), rva_new)
@@ -725,7 +724,6 @@ class EngineDraw:
         cfg = self._cfg()
         ger_id = ag.d(country_addr + 0x18)
         tgt_id = ag.d(target_addr + 0x18)
-        prov_vt = ag.base + 0x25E6F08
 
         # 1. 候选「段」（0.15.6 按段配对）：段容器全量省 × 控制图判定共存。
         #    66:2 双段（段1=东普鲁士侧/段2=波兰西侧）＝用户理想的两个前线

@@ -30,9 +30,10 @@ asrlib/
 dll/vendor/
 
 # ── 编辑器 / 系统 ──
-.vscode/
 .idea/
 *.swp
 Thumbs.db
 desktop.ini
 .DS_Store
+.pytest_cache/
+store.db
